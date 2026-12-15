@@ -1,0 +1,227 @@
+// Reads text in comic images, entirely on this computer (PaddleOCR models on ONNX Runtime).
+import * as ort from './ort/ort.wasm.min.mjs';
+import { mapToBoxes, groupLines, tilesFor, scriptOf, joinLines, isSpeech } from './geometry.js';
+
+const threads = n => (n > 4 ? Math.min(8, n >> 1) : Math.max(1, n - 1));
+ort.env.wasm.wasmPaths = new URL('./ort/', import.meta.url).href;
+ort.env.wasm.numThreads = self.crossOriginIsolated ? threads(navigator.hardwareConcurrency || 2) : 1;
+
+const MODELS = { main: ['rec-main.onnx', 'dict-main.txt'], ko: ['rec-ko.onnx', 'dict-ko.txt'], ru: ['rec-ru.onnx', 'dict-ru.txt'], th: ['rec-th.onnx', 'dict-th.txt'] };
+const loaded = {};
+const once = (k, f) => (loaded[k] = loaded[k] || f().catch(e => { delete loaded[k]; throw e; }));
+const session = async f => {
+  const r = await fetch(new URL('./models/' + f, import.meta.url));
+  if (!r.ok) throw new Error('Missing model file ' + f);
+  return ort.InferenceSession.create(new Uint8Array(await r.arrayBuffer()), { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
+};
+const detector = () => once('det', () => session('det.onnx'));
+const reader = k => once(k, async () => {
+  const dict = (await (await fetch(new URL('./models/' + MODELS[k][1], import.meta.url))).text()).replace(/\r/g, '').replace(/\n$/, '').split('\n');
+  return { s: await session(MODELS[k][0]), dict: [...dict, ' '] };
+});
+
+// ---------- images ----------
+const images = new Map(); // key -> Promise<ImageBitmap>, most recent last
+function image(src, data) {
+  let p = images.get(src);
+  if (p) { images.delete(src); images.set(src, p); return p; }
+  if (!data && !/^https?:|^data:/.test(src)) return Promise.reject(new Error('need-data'));
+  p = (async () => {
+    const r = await fetch(data || src, { credentials: 'include', cache: 'force-cache' });
+    if (!r.ok) throw new Error('image ' + r.status);
+    return createImageBitmap(await r.blob());
+  })();
+  p.catch(() => images.delete(src));
+  images.set(src, p);
+  while (images.size > 8) { const [k, old] = images.entries().next().value; images.delete(k); old.then(b => setTimeout(() => b.close(), 60000), () => {}); }
+  return p;
+}
+
+const canvas = (w, h) => { const c = new OffscreenCanvas(w, h), g = c.getContext('2d', { willReadFrequently: true }); g.imageSmoothingQuality = 'high'; return [c, g]; };
+
+// ---------- find lines ----------
+async function findLines(c) {
+  const W = c.width, H = c.height;
+  const k = Math.min(1.5, 960 / Math.min(W, H), 1600 / Math.max(W, H));
+  const w = Math.max(32, Math.round(W * k / 32) * 32), h = Math.max(32, Math.round(H * k / 32) * 32);
+  const [, g] = canvas(w, h);
+  g.drawImage(c, 0, 0, w, h);
+  const d = g.getImageData(0, 0, w, h).data, n = w * h, x = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) { // the model expects blue, green, red
+    x[i] = (d[i * 4 + 2] / 255 - 0.485) / 0.229;
+    x[n + i] = (d[i * 4 + 1] / 255 - 0.456) / 0.224;
+    x[2 * n + i] = (d[i * 4] / 255 - 0.406) / 0.225;
+  }
+  const s = await detector();
+  const out = await s.run({ [s.inputNames[0]]: new ort.Tensor('float32', x, [1, 3, h, w]) });
+  const fx = W / w, fy = H / h;
+  return mapToBoxes(out[s.outputNames[0]].data, w, h).map(b => ({ x: b.x * fx, y: b.y * fy, w: b.w * fx, h: b.h * fy }));
+}
+
+// ---------- read lines ----------
+async function readLines(k, c, lines) {
+  const { s, dict } = await reader(k);
+  const jobs = lines.map((l, i) => { const v = l.h > l.w * 1.5; return { i, l, v, w: Math.max(32, Math.min(1600, Math.round((v ? l.h / l.w : l.w / l.h) * 48))) }; }).sort((a, b) => a.w - b.w);
+  const res = [];
+  for (let at = 0; at < jobs.length;) {
+    let end = at + 1;
+    while (end < jobs.length && end - at < 6 && jobs[end].w < jobs[at].w * 1.35 + 24) end++;
+    const part = jobs.slice(at, end); at = end;
+    const w = Math.ceil(part[part.length - 1].w / 8) * 8, n = w * 48, x = new Float32Array(part.length * 3 * n);
+    part.forEach((j, b) => {
+      const [, g] = canvas(j.w, 48);
+      if (j.v) { g.translate(0, 48); g.rotate(-Math.PI / 2); g.drawImage(c, j.l.x, j.l.y, j.l.w, j.l.h, 0, 0, 48, j.w); } // columns are read turned 90 degrees left
+      else g.drawImage(c, j.l.x, j.l.y, j.l.w, j.l.h, 0, 0, j.w, 48);
+      const d = g.getImageData(0, 0, j.w, 48).data;
+      for (let y = 0; y < 48; y++) for (let X = 0; X < j.w; X++) for (let ch = 0; ch < 3; ch++)
+        x[(b * 3 + ch) * n + y * w + X] = d[(y * j.w + X) * 4 + 2 - ch] / 127.5 - 1;
+    });
+    const t = (await s.run({ [s.inputNames[0]]: new ort.Tensor('float32', x, [part.length, 3, 48, w]) }))[s.outputNames[0]];
+    const [, T, C] = t.dims, o = t.data;
+    part.forEach((j, b) => {
+      let text = '', sum = 0, cnt = 0, last = 0;
+      for (let q = 0; q < T; q++) {
+        const off = (b * T + q) * C;
+        let best = 0, v = o[off];
+        for (let z = 1; z < C; z++) if (o[off + z] > v) { v = o[off + z]; best = z; }
+        if (best && best !== last) { text += dict[best] ?? ''; sum += v; cnt++; }
+        last = best;
+      }
+      const solid = text.replace(/[\s　]/g, '').length;
+      const conf = cnt ? sum / cnt : 0;
+      // A wrong-language reader tends to skip letters, so a short result for a long line scores low.
+      res[j.i] = { text: text.replace(/　/g, ' ').trim(), conf, score: conf * Math.min(1, solid / Math.max(1, j.w / 48 * 0.55)) };
+    });
+  }
+  return res;
+}
+
+const GOOD = 0.88;
+const mem = {}; // page address -> { k: last good reader, kana: saw Japanese }
+async function readBlock(c, b, site, lang) {
+  const m = mem[site] = mem[site] || { k: 'main', hits: 0, misses: 0 };
+  const forced = { ja: 'main', zh: 'main', ko: 'ko' }[lang];
+  const tries = forced ? [forced] : [m.k, ...Object.keys(MODELS).filter(k => k !== m.k)];
+  const avg = (r, f) => r.reduce((s, x) => s + x[f] * Math.max(1, x.text.length), 0) / r.reduce((s, x) => s + Math.max(1, x.text.length), 0);
+  // Work out the language from the two longest lines, then read the whole block with the winner.
+  // Once a site's language is certain the others are skipped, until several blocks in a row make no sense.
+  const long = [...b.lines].sort((x, y) => y.w * y.h - x.w * x.h).slice(0, 2);
+  let best = { k: tries[0], r: await readLines(tries[0], c, b.lines) };
+  best.score = avg(best.r, 'score');
+  if (best.score <= GOOD && tries.length > 1 && !(m.hits > 2 && m.misses < 6)) {
+    let top = { k: best.k, score: best.score };
+    for (const k of tries.slice(1)) {
+      const score = avg(await readLines(k, c, long), 'score');
+      if (score > top.score) top = { k, score };
+      if (score > GOOD) break;
+    }
+    if (top.k !== best.k) { best = { k: top.k, r: await readLines(top.k, c, b.lines) }; best.score = avg(best.r, 'score'); }
+  }
+  const kept = best.r.filter(x => x.conf > 0.5 && x.text);
+  if (best.score > GOOD) { if (m.k !== best.k) m.hits = 0; m.k = best.k; m.hits++; m.misses = 0; } else m.misses++;
+  if (!kept.length) return null;
+  const script = scriptOf(kept.map(x => x.text).join(''));
+  const text = joinLines(kept.map(x => x.text), script), conf = avg(kept, 'conf');
+  if (!isSpeech(text, conf)) return null;
+  return { text, script };
+}
+
+// ---------- colours and free space around a block ----------
+function scene(g, W, H) {
+  const d = g.getImageData(0, 0, W, H).data;
+  const px = (x, y) => { const i = ((y | 0) * W + (x | 0)) * 4; return [d[i], d[i + 1], d[i + 2]]; };
+  const far = (a, b) => Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
+  const edge = (x, y, w, h) => { // pixels along the border of a box
+    const out = [], x1 = Math.min(W - 1, x + w), y1 = Math.min(H - 1, y + h); x = Math.max(0, x); y = Math.max(0, y);
+    for (let X = x; X <= x1; X += 2) out.push(px(X, y), px(X, y1));
+    for (let Y = y; Y <= y1; Y += 2) out.push(px(x, Y), px(x1, Y));
+    return out;
+  };
+  const paper = b => { // the commonest colour inside the box is what the text is printed on
+    const bins = new Map(), x1 = Math.min(W - 1, b.x + b.w), y1 = Math.min(H - 1, b.y + b.h);
+    const step = Math.max(1, Math.floor(Math.sqrt(b.w * b.h / 3000)));
+    for (let y = Math.max(0, b.y); y <= y1; y += step) for (let x = Math.max(0, b.x); x <= x1; x += step) {
+      const p = px(x, y), k = (p[0] >> 5) * 64 + (p[1] >> 5) * 8 + (p[2] >> 5), e = bins.get(k) || [0, 0, 0, 0];
+      e[0]++; e[1] += p[0]; e[2] += p[1]; e[3] += p[2]; bins.set(k, e);
+    }
+    const e = [...bins.values()].reduce((m, v) => (v[0] > m[0] ? v : m), [0, 0, 0, 0]), c = [1, 2, 3].map(i => Math.round(e[i] / (e[0] || 1)));
+    const ring = edge(b.x, b.y, b.w, b.h);
+    return { c, flat: ring.filter(p => far(p, c) < 40).length / ring.length };
+  };
+  const blocked = (a, b, vertical) => { // a drawn outline running between two lines
+    const A = a.paper = a.paper || paper(a), B = b.paper = b.paper || paper(b);
+    if (A.flat < 0.6 || B.flat < 0.6) return false;
+    if (far(A.c, B.c) > 60) return true;
+    const [p, q] = vertical ? ['x', 'w'] : ['y', 'h'], [r, s] = vertical ? ['y', 'h'] : ['x', 'w'];
+    const [f, l] = a[p] < b[p] ? [a, b] : [b, a];
+    const from = f[p] + f[q] - 1, to = l[p] + 1, lo = Math.max(a[r], b[r]), hi = Math.min(a[r] + a[s], b[r] + b[s]);
+    if (to - from < 3) return false;
+    let hit = 0, n = 0;
+    for (let i = lo; i < hi; i += 2) { n++; for (let j = from; j <= to; j++) if (far(vertical ? px(j, i) : px(i, j), A.c) > 90) { hit++; break; } }
+    return n > 0 && hit / n > 0.85;
+  };
+  const room = (b, others) => { // largest plain rectangle around the text, i.e. the inside of the bubble
+    const P = paper(b);
+    const r = { x0: Math.max(0, b.x), y0: Math.max(0, b.y), x1: Math.min(W - 1, b.x + b.w), y1: Math.min(H - 1, b.y + b.h) };
+    if (P.flat >= 0.65) {
+      const gx = Math.max(b.w * 0.8, b.h * 0.45), gy = Math.max(b.h * 0.35, b.w * 0.2), step = 2;
+      const lim = { x0: Math.max(0, b.x - gx), x1: Math.min(W - 1, b.x + b.w + gx), y0: Math.max(0, b.y - gy), y1: Math.min(H - 1, b.y + b.h + gy) };
+      const clear = t => !others.some(o => o !== b && o.x < t.x1 + 6 && o.x + o.w > t.x0 - 6 && o.y < t.y1 + 6 && o.y + o.h > t.y0 - 6 && !(o.x < r.x1 && o.x + o.w > r.x0 && o.y < r.y1 && o.y + o.h > r.y0));
+      const plain = (x0, y0, x1, y1) => { let n = 0, bad = 0; for (let y = y0; y <= y1; y += 2) for (let x = x0; x <= x1; x += 2) { n++; if (far(px(x, y), P.c) > 40) bad++; } return bad <= n * 0.02; };
+      const open = { x0: 1, x1: 1, y0: 1, y1: 1 };
+      while (open.x0 || open.x1 || open.y0 || open.y1) for (const s of ['x0', 'x1', 'y0', 'y1']) {
+        if (!open[s]) continue;
+        const t = { ...r, [s]: r[s] + (s[1] === '0' ? -step : step) };
+        const ok = (s[1] === '0' ? t[s] >= lim[s] : t[s] <= lim[s]) && clear(t) && (s[0] === 'x' ? plain(t[s], r.y0, t[s], r.y1) : plain(r.x0, t[s], r.x1, t[s]));
+        if (ok) r[s] = t[s]; else open[s] = 0;
+      }
+    }
+    return { x: r.x0, y: r.y0, w: r.x1 - r.x0, h: r.y1 - r.y0, bg: P.c, flat: P.flat >= 0.65 };
+  };
+  return { blocked, room };
+}
+
+// ---------- jobs ----------
+async function open({ src, data }) {
+  const b = await image(src, data);
+  return { w: b.width, h: b.height, tiles: tilesFor(b.width, b.height) };
+}
+// A neighbouring image; placeholders and spacers don't count.
+const piece = src => image(src).then(b => (b.width >= 300 ? b : null), () => null);
+async function tile({ src, data, i, prev, next, site, lang }) {
+  const im = await image(src, data), span = tilesFor(im.width, im.height)[i];
+  const k = Math.min(1, 1600 / im.width), W = Math.round(im.width * k);
+  const y0 = span[0] * k, y1 = span[1] * k, ext = Math.round(W * 0.35);
+  const full = im.height * k;
+  const before = prev && i === 0 ? await piece(prev) : null;
+  const after = next && span[1] === im.height ? await piece(next) : null;
+  // The canvas covers this tile plus a margin on each side, so a bubble cut by a tile or image edge is read whole.
+  const top = Math.round(y0 - (i || before ? ext : 0)), bottom = Math.round(y1 + (span[1] < im.height || after ? ext : 0));
+  const [c, g] = canvas(W, bottom - top);
+  g.fillStyle = '#fff'; g.fillRect(0, 0, W, bottom - top);
+  g.drawImage(im, 0, -top, W, full);
+  if (before) { const h = before.height * W / before.width; g.drawImage(before, 0, -top - h, W, h); }
+  if (after) g.drawImage(after, 0, full - top, W, after.height * W / after.width);
+  const sc = scene(g, W, bottom - top);
+  const all = groupLines(await findLines(c), sc.blocked);
+  // Each block belongs to the tile that holds its centre, so overlaps are never translated twice.
+  const mine = all.filter(b => { const m = b.y + b.h / 2 + top; return m >= y0 && m < y1; });
+  const out = [];
+  for (const b of mine) {
+    const r = await readBlock(c, b, site, lang);
+    if (!r) continue;
+    const f = sc.room(b, all), size = b.lines.map(l => (b.vertical ? l.w : l.h)).sort((x, y) => x - y)[b.lines.length >> 1];
+    out.push({ text: r.text, script: r.script, x: f.x / W, y: (f.y + top) / full, w: f.w / W, h: f.h / full, size: size / W, bg: f.bg, flat: f.flat });
+  }
+  const sl = lang && lang !== 'auto' && lang !== 'other' ? (lang === 'zh' ? 'zh-CN' : lang) : null;
+  // Short kanji-only lines are Japanese if the page has kana; a long line without any kana is Chinese.
+  if (out.some(b => b.script === 'ja')) mem[site].kana = true; else if (out.some(b => b.script === 'han' && b.text.length >= 8)) mem[site].kana = false;
+  const kana = mem[site] && mem[site].kana;
+  for (const b of out) b.lang = sl || (b.script !== 'han' ? b.script : kana && b.text.length < 8 ? 'ja' : 'zh-CN');
+  return { blocks: out };
+}
+
+let chain = Promise.resolve();
+onmessage = ({ data: { id, msg } }) => {
+  chain = chain.then(() => (msg.t === 'open' ? open(msg) : tile(msg))).then(r => postMessage({ id, r }), e => postMessage({ id, r: { error: String((e && e.message) || e) } }));
+};

@@ -1,0 +1,126 @@
+// Panelingo background: per-site switch, translation requests, and the OCR page's lifetime.
+const IDLE_CLOSE_MS = 5 * 60 * 1000;
+let lastOcr = 0;
+const seen = () => { lastOcr = Date.now(); chrome.storage.session.set({ lastSeen: lastOcr }).catch(() => {}); };
+
+// ---------- per-site on/off (private windows are kept in memory only) ----------
+const area = tab => (tab && tab.incognito ? chrome.storage.session : chrome.storage.local);
+const hostOf = url => { try { const u = new URL(url); return /^https?:|^file:/.test(u.protocol) ? (u.hostname || 'local files') : ''; } catch { return ''; } };
+async function siteState(tab) {
+  const host = hostOf(tab && tab.url);
+  const { sites = {} } = await area(tab).get('sites');
+  const s = sites[host] || {};
+  return { host, on: !!s.on, lang: s.lang || 'auto' };
+}
+async function setSite(tab, patch) {
+  const host = hostOf(tab.url);
+  if (!host) return;
+  const { sites = {} } = await area(tab).get('sites');
+  sites[host] = { ...sites[host], ...patch };
+  await area(tab).set({ sites });
+  await announce(tab);
+}
+async function announce(tab) {
+  const state = await siteState(tab);
+  badge(tab.id, state.on);
+  // Tabs that were open before the extension was installed don't have the page script yet.
+  const alive = await chrome.tabs.sendMessage(tab.id, { t: 'state', state }).catch(() => null);
+  if (!alive && state.on) await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, files: ['content.js'] }).catch(() => {});
+}
+function badge(tabId, on) {
+  chrome.action.setBadgeText({ tabId, text: on ? 'EN' : '' }).catch(() => {});
+  chrome.action.setBadgeBackgroundColor({ tabId, color: '#c8321f' }).catch(() => {});
+}
+chrome.commands.onCommand.addListener(async (cmd, tab) => {
+  if (cmd !== 'toggle') return;
+  tab = tab || (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0];
+  if (tab) setSite(tab, { on: !(await siteState(tab)).on });
+});
+
+// ---------- OCR page ----------
+let creating = null;
+async function ensureOcr() {
+  seen();
+  if (await chrome.offscreen.hasDocument()) return;
+  creating = creating || chrome.offscreen.createDocument({ url: 'offscreen.html', reasons: ['WORKERS'], justification: 'Reads the text in comic images on this computer.' }).finally(() => { creating = null; });
+  await creating;
+}
+// Many comic hosts only serve images when the request says it came from their own site.
+const refDone = new Map();
+async function allowImageHost(src, pageUrl) {
+  if (!/^https?:/.test(src) || !/^https?:/.test(pageUrl)) return;
+  const host = new URL(src).hostname, referer = new URL(pageUrl).origin + '/';
+  if (refDone.get(host) === referer) return;
+  let id = 7; for (const c of host) id = (id * 31 + c.charCodeAt(0)) % 2000000000;
+  await chrome.declarativeNetRequest.updateSessionRules({
+    removeRuleIds: [id + 1],
+    addRules: [{ id: id + 1, priority: 1,
+      action: { type: 'modifyHeaders', requestHeaders: [{ header: 'referer', operation: 'set', value: referer }, { header: 'origin', operation: 'remove' }] },
+      condition: { initiatorDomains: [chrome.runtime.id], requestDomains: [host], resourceTypes: ['xmlhttprequest'] } }]
+  }).catch(() => {});
+  refDone.set(host, referer);
+}
+async function ocr(msg, sender) {
+  for (const s of [msg.src, msg.prev, msg.next]) if (s) await allowImageHost(s, sender.url || '');
+  await ensureOcr();
+  const r = await chrome.runtime.sendMessage({ ...msg, to: 'ocr', site: String((sender.tab && sender.tab.url) || sender.url).split('#')[0] });
+  seen();
+  return r || { error: 'The text reader did not answer.' };
+}
+
+// ---------- translation ----------
+const memo = new Map();
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function askGoogle(texts, sl) {
+  const body = new URLSearchParams();
+  texts.forEach(q => body.append('q', q));
+  for (let i = 0; ; i++) {
+    try {
+      const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 12000);
+      const r = await fetch(`https://translate.googleapis.com/translate_a/t?client=gtx&sl=${sl}&tl=en&format=text`, { method: 'POST', body, signal: ctl.signal, credentials: 'omit' }).finally(() => clearTimeout(timer));
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const j = await r.json();
+      const list = Array.isArray(j) ? j : [j];
+      if (list.length !== texts.length) throw new Error('unexpected reply');
+      return list.map(x => (Array.isArray(x) ? { text: String(x[0]), lang: x[1] } : { text: String(x), lang: sl }));
+    } catch (e) {
+      if (i >= 2) throw e;
+      await sleep(700 * 2 ** i);
+    }
+  }
+}
+async function translate(items) {
+  const groups = {};
+  for (const it of items) if (!memo.has(it.lang + it.text)) (groups[it.lang] = groups[it.lang] || new Set()).add(it.text);
+  await Promise.all(Object.entries(groups).map(async ([lang, set]) => {
+    const all = [...set];
+    for (let i = 0; i < all.length; i += 40) {
+      const part = all.slice(i, i + 40);
+      (await askGoogle(part, lang)).forEach((r, k) => memo.set(lang + part[k], r));
+    }
+  }));
+  const out = items.map(it => memo.get(it.lang + it.text));
+  if (memo.size > 4000) memo.clear();
+  return out;
+}
+
+// ---------- messages ----------
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  if (msg.to === 'ocr') return; // meant for the OCR page
+  const go = p => { p.then(reply, e => reply({ error: String((e && e.message) || e) })); return true; };
+  if (msg.t === 'hello') return go(siteState(sender.tab).then(s => { badge(sender.tab.id, s.on); return s; }));
+  if (msg.t === 'open' || msg.t === 'tile') return go(ocr(msg, sender));
+  if (msg.t === 'translate') return go(translate(msg.items).then(out => ({ out })));
+  if (msg.t === 'popup') return go(chrome.tabs.get(msg.tabId).then(siteState));
+  if (msg.t === 'set') return go(chrome.tabs.get(msg.tabId).then(tab => setSite(tab, msg.patch)).then(() => ({ ok: true })));
+});
+
+// ---------- housekeeping: free memory when idle, pick up new files after an update ----------
+chrome.alarms.create('tick', { periodInMinutes: 1 });
+chrome.alarms.onAlarm.addListener(async () => {
+  const { lastSeen = 0 } = await chrome.storage.session.get('lastSeen');
+  const last = Math.max(lastOcr, lastSeen);
+  if (Date.now() - last > IDLE_CLOSE_MS && await chrome.offscreen.hasDocument()) chrome.offscreen.closeDocument().catch(() => {});
+  const disk = await fetch(chrome.runtime.getURL('manifest.json'), { cache: 'no-store' }).then(r => r.json()).catch(() => null);
+  if (disk && disk.version !== chrome.runtime.getManifest().version) chrome.runtime.reload();
+});

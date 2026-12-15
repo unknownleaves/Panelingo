@@ -1,0 +1,45 @@
+# Panelingo
+
+Translates manga, manhwa and manhua pages into English, right on the page, as you scroll.
+
+## Install (Opera on Windows)
+
+Paste into PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/unknownleaves/Panelingo/main/install.ps1 | iex
+```
+
+The script downloads the extension and loads it into Opera (Developer mode → Load unpacked). Run the same line again to update.
+
+## Use
+
+Open a comic page and press **Alt+T**, or click the Panelingo icon and flip the switch. It remembers each site you turn on and stays off everywhere else. If it guesses the language wrong, pick it in the popup.
+
+## How it works
+
+1. **Find and read:** PaddleOCR models find and read the text in images near the screen, on your own computer. Nearest images go first.
+2. **Group:** lines are joined into speech bubbles in reading order, including vertical columns and bubbles split across two image files.
+3. **Translate:** the text is sent to Google Translate's free web endpoint. Images are never uploaded.
+4. **Draw:** the English is fitted into the bubble on top of the page.
+
+| Reader | Languages |
+|---|---|
+| `rec-main` | Japanese, Chinese, Latin-alphabet languages |
+| `rec-ko` | Korean |
+| `rec-ru` | Russian and other East Slavic languages |
+| `rec-th` | Thai |
+
+## Known limits
+
+- Translations are machine quality.
+- Large hand-drawn sound effects are often skipped, and messy handwriting can be misread.
+- Sites that lock their images can't be read.
+- The Google endpoint is unofficial, so it could be limited or changed without notice.
+
+## Development
+
+- `node --test tests/*.mjs` runs the unit tests.
+- Raise `version` in `src/manifest.json` with every release. Installed copies reload themselves when the version on disk changes.
+
+Includes [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) models (Apache 2.0) and [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT). See `licenses/`.

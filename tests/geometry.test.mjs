@@ -1,0 +1,12 @@
+import test from 'node:test'; import assert from 'node:assert/strict';
+import { mapToBoxes, groupLines, tilesFor, scriptOf, joinLines, isSpeech } from '../src/geometry.js';
+const map = (w, h, rects) => { const p = new Float32Array(w * h); for (const [x, y, a, b] of rects) for (let Y = y; Y < y + b; Y++) for (let X = x; X < x + a; X++) p[Y * w + X] = 0.9; return p; };
+test('columns bridged by furigana are split', () => assert.equal(mapToBoxes(map(100, 100, [[20, 10, 8, 70], [40, 10, 8, 60], [28, 30, 12, 12]]), 100, 100).length, 2));
+test('one solid line stays whole', () => assert.equal(mapToBoxes(map(100, 60, [[10, 20, 70, 10]]), 100, 60).length, 1));
+test('faint noise is ignored', () => assert.equal(mapToBoxes(new Float32Array(400).fill(0.2), 20, 20).length, 0));
+test('vertical columns read right to left', () => { const g = groupLines([{ x: 10, y: 0, w: 20, h: 100 }, { x: 60, y: 0, w: 20, h: 90 }, { x: 35, y: 0, w: 20, h: 80 }]); assert.equal(g.length, 1); assert.deepEqual(g[0].lines.map(l => l.x), [60, 35, 10]); });
+test('rows read top to bottom; distant bubbles stay apart', () => { const g = groupLines([{ x: 0, y: 40, w: 200, h: 30 }, { x: 10, y: 0, w: 180, h: 30 }, { x: 0, y: 300, w: 200, h: 30 }]); assert.equal(g.length, 2); assert.deepEqual(g[0].lines.map(l => l.y), [0, 40]); });
+test('an outline between lines keeps bubbles apart', () => assert.equal(groupLines([{ x: 0, y: 0, w: 200, h: 30 }, { x: 0, y: 40, w: 200, h: 30 }], () => true).length, 2));
+test('tiles cover a long strip with no gaps', () => { const t = tilesFor(800, 12001); assert.equal(t[0][0], 0); assert.equal(t.at(-1)[1], 12001); t.slice(1).forEach((x, i) => assert.equal(x[0], t[i][1])); assert.equal(tilesFor(1000, 1500).length, 1); });
+test('scripts and joining', () => { assert.equal(scriptOf('手紙だ'), 'ja'); assert.equal(scriptOf('快跑'), 'han'); assert.equal(scriptOf('가자'), 'ko'); assert.equal(joinLines(['手', '紙'], 'han'), '手紙'); assert.equal(joinLines(['some-', 'thing', 'else'], 'auto'), 'something else'); });
+test('page numbers and noise are not speech', () => { assert.equal(isSpeech('127', 1), false); assert.equal(isSpeech('…!?', 1), false); assert.equal(isSpeech('行くぞ', 0.95), true); });

@@ -1,0 +1,3 @@
+*.onnx binary
+*.wasm binary
+src/ort/** -text
