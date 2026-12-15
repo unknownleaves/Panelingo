@@ -10,7 +10,8 @@ async function siteState(tab) {
   const host = hostOf(tab && tab.url);
   const { sites = {} } = await area(tab).get('sites');
   const s = sites[host] || {};
-  return { host, on: !!s.on, lang: s.lang || 'auto' };
+  const { aiOff = false } = await chrome.storage.local.get('aiOff');
+  return { host, on: !!s.on, lang: s.lang || 'auto', ai: !aiOff };
 }
 async function setSite(tab, patch) {
   const host = hostOf(tab.url);
@@ -42,7 +43,12 @@ let creating = null;
 async function ensureOcr() {
   seen();
   if (await chrome.offscreen.hasDocument()) return;
-  creating = creating || chrome.offscreen.createDocument({ url: 'offscreen.html', reasons: ['WORKERS'], justification: 'Reads the text in comic images on this computer.' }).finally(() => { creating = null; });
+  const { aiOff = false } = await chrome.storage.local.get('aiOff');
+  // The local AI server turns away requests that carry an extension's address, so leave that header out.
+  await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [1], addRules: [{ id: 1, priority: 2,
+    action: { type: 'modifyHeaders', requestHeaders: [{ header: 'origin', operation: 'remove' }] },
+    condition: { initiatorDomains: [chrome.runtime.id], requestDomains: ['127.0.0.1'], resourceTypes: ['xmlhttprequest'] } }] }).catch(() => {});
+  creating = creating || chrome.offscreen.createDocument({ url: 'offscreen.html' + (aiOff ? '' : '?ai'), reasons: ['WORKERS'], justification: 'Reads the text in comic images on this computer.' }).finally(() => { creating = null; });
   await creating;
 }
 // Many comic hosts only serve images when the request says it came from their own site.
@@ -53,8 +59,8 @@ async function allowImageHost(src, pageUrl) {
   if (refDone.get(host) === referer) return;
   let id = 7; for (const c of host) id = (id * 31 + c.charCodeAt(0)) % 2000000000;
   await chrome.declarativeNetRequest.updateSessionRules({
-    removeRuleIds: [id + 1],
-    addRules: [{ id: id + 1, priority: 1,
+    removeRuleIds: [id + 10],
+    addRules: [{ id: id + 10, priority: 1,
       action: { type: 'modifyHeaders', requestHeaders: [{ header: 'referer', operation: 'set', value: referer }, { header: 'origin', operation: 'remove' }] },
       condition: { initiatorDomains: [chrome.runtime.id], requestDomains: [host], resourceTypes: ['xmlhttprequest'] } }]
   }).catch(() => {});
@@ -106,13 +112,13 @@ async function translate(items) {
 
 // ---------- messages ----------
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
-  if (msg.to === 'ocr') return; // meant for the OCR page
+  if (msg.to) return; // meant for the OCR page
   const go = p => { p.then(reply, e => reply({ error: String((e && e.message) || e) })); return true; };
   if (msg.t === 'hello') return go(siteState(sender.tab).then(s => { badge(sender.tab.id, s.on); return s; }));
   if (msg.t === 'open' || msg.t === 'tile') return go(ocr(msg, sender));
   if (msg.t === 'translate') return go(translate(msg.items).then(out => ({ out })));
   if (msg.t === 'popup') return go(chrome.tabs.get(msg.tabId).then(siteState));
-  if (msg.t === 'set') return go(chrome.tabs.get(msg.tabId).then(tab => setSite(tab, msg.patch)).then(() => ({ ok: true })));
+  if (msg.t === 'set') return go(chrome.tabs.get(msg.tabId).then(async tab => { if ('ai' in msg.patch) { await chrome.storage.local.set({ aiOff: !msg.patch.ai }); await announce(tab); } else await setSite(tab, msg.patch); }).then(() => ({ ok: true })));
 });
 
 // ---------- housekeeping: free memory when idle, pick up new files after an update ----------

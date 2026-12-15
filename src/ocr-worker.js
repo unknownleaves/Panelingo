@@ -1,8 +1,8 @@
 // Reads text in comic images, entirely on this computer (PaddleOCR models on ONNX Runtime).
 import * as ort from './ort/ort.wasm.min.mjs';
-import { mapToBoxes, groupLines, tilesFor, scriptOf, joinLines, isSpeech } from './geometry.js';
+import { mapToBoxes, groupLines, tilesFor, scriptOf, joinLines, judge, pageOrder } from './geometry.js';
 
-const threads = n => (n > 4 ? Math.min(8, n >> 1) : Math.max(1, n - 1));
+const threads = n => (n > 4 ? Math.min(12, n >> 1) : Math.max(1, n - 1));
 ort.env.wasm.wasmPaths = new URL('./ort/', import.meta.url).href;
 ort.env.wasm.numThreads = self.crossOriginIsolated ? threads(navigator.hardwareConcurrency || 2) : 1;
 
@@ -55,13 +55,13 @@ async function findLines(c) {
   const s = await detector();
   const out = await s.run({ [s.inputNames[0]]: new ort.Tensor('float32', x, [1, 3, h, w]) });
   const fx = W / w, fy = H / h;
-  return mapToBoxes(out[s.outputNames[0]].data, w, h).map(b => ({ x: b.x * fx, y: b.y * fy, w: b.w * fx, h: b.h * fy }));
+  return mapToBoxes(out[s.outputNames[0]].data, w, h).map(b => ({ x: b.x * fx, y: b.y * fy, w: b.w * fx, h: b.h * fy, lean: b.lean && { ang: b.lean.ang, cx: b.lean.cx * fx, cy: b.lean.cy * fy, len: b.lean.len * fx, thick: b.lean.thick * fy } }));
 }
 
 // ---------- read lines ----------
 async function readLines(k, c, lines) {
   const { s, dict } = await reader(k);
-  const jobs = lines.map((l, i) => { const v = l.h > l.w * 1.5; return { i, l, v, w: Math.max(32, Math.min(1600, Math.round((v ? l.h / l.w : l.w / l.h) * 48))) }; }).sort((a, b) => a.w - b.w);
+  const jobs = lines.map((l, i) => { const v = l.h > l.w * 1.5, t = l.lean || { ang: v ? Math.PI / 2 : 0, cx: l.x + l.w / 2, cy: l.y + l.h / 2, len: v ? l.h : l.w, thick: v ? l.w : l.h }; return { i, l, t, w: Math.max(32, Math.min(1600, Math.round(t.len / t.thick * 48))) }; }).sort((a, b) => a.w - b.w);
   const res = [];
   for (let at = 0; at < jobs.length;) {
     let end = at + 1;
@@ -70,8 +70,10 @@ async function readLines(k, c, lines) {
     const w = Math.ceil(part[part.length - 1].w / 8) * 8, n = w * 48, x = new Float32Array(part.length * 3 * n);
     part.forEach((j, b) => {
       const [, g] = canvas(j.w, 48);
-      if (j.v) { g.translate(0, 48); g.rotate(-Math.PI / 2); g.drawImage(c, j.l.x, j.l.y, j.l.w, j.l.h, 0, 0, 48, j.w); } // columns are read turned 90 degrees left
-      else g.drawImage(c, j.l.x, j.l.y, j.l.w, j.l.h, 0, 0, j.w, 48);
+      // Turn the line level, pointing right. Columns are read turned 90 degrees left.
+      g.translate(j.w / 2, 24); g.scale(j.w / j.t.len, 48 / j.t.thick); g.rotate(-j.t.ang); g.translate(-j.t.cx, -j.t.cy);
+      const x0 = Math.max(0, Math.floor(j.l.x - 8)), y0 = Math.max(0, Math.floor(j.l.y - 8)), sw = Math.min(c.width - x0, Math.ceil(j.l.w + 16)), sh = Math.min(c.height - y0, Math.ceil(j.l.h + 16));
+      g.drawImage(c, x0, y0, sw, sh, x0, y0, sw, sh);
       const d = g.getImageData(0, 0, j.w, 48).data;
       for (let y = 0; y < 48; y++) for (let X = 0; X < j.w; X++) for (let ch = 0; ch < 3; ch++)
         x[(b * 3 + ch) * n + y * w + X] = d[(y * j.w + X) * 4 + 2 - ch] / 127.5 - 1;
@@ -97,33 +99,39 @@ async function readLines(k, c, lines) {
 }
 
 const GOOD = 0.88;
-const mem = {}; // page address -> { k: last good reader, kana: saw Japanese }
-async function readBlock(c, b, site, lang) {
-  const m = mem[site] = mem[site] || { k: 'main', hits: 0, misses: 0 };
+const mem = {}; // page address -> { k: its language's reader, sure, kana: saw Japanese }
+const avg = (r, f) => r.reduce((s, x) => s + x[f] * Math.max(1, x.text.length), 0) / r.reduce((s, x) => s + Math.max(1, x.text.length), 0);
+
+// One page, one language: decide it from the longest lines, where a wrong reader can't look right by luck.
+async function pickReader(c, blocks, site, lang) {
   const forced = { ja: 'main', zh: 'main', ko: 'ko' }[lang];
-  const tries = forced ? [forced] : [m.k, ...Object.keys(MODELS).filter(k => k !== m.k)];
-  const avg = (r, f) => r.reduce((s, x) => s + x[f] * Math.max(1, x.text.length), 0) / r.reduce((s, x) => s + Math.max(1, x.text.length), 0);
-  // Work out the language from the two longest lines, then read the whole block with the winner.
-  // Once a site's language is certain the others are skipped, until several blocks in a row make no sense.
-  const long = [...b.lines].sort((x, y) => y.w * y.h - x.w * x.h).slice(0, 2);
-  let best = { k: tries[0], r: await readLines(tries[0], c, b.lines) };
-  best.score = avg(best.r, 'score');
-  if (best.score <= GOOD && tries.length > 1 && !(m.hits > 2 && m.misses < 6)) {
-    let top = { k: best.k, score: best.score };
-    for (const k of tries.slice(1)) {
-      const score = avg(await readLines(k, c, long), 'score');
-      if (score > top.score) top = { k, score };
-      if (score > GOOD) break;
-    }
-    if (top.k !== best.k) { best = { k: top.k, r: await readLines(top.k, c, b.lines) }; best.score = avg(best.r, 'score'); }
+  if (forced) return forced;
+  const m = mem[site] = mem[site] || { k: 'main', sure: false };
+  const long = blocks.flatMap(b => b.lines).map(l => ({ l, n: Math.max(l.w, l.h) / Math.min(l.w, l.h) })).sort((a, b) => b.n - a.n).slice(0, 4).map(x => x.l);
+  if (!long.length) return m.k;
+  let best = { k: m.k, score: avg(await readLines(m.k, c, long), 'score') };
+  if (best.score > GOOD || (m.sure && best.score > 0.5)) { if (long.length > 2) m.sure = true; return m.k; }
+  for (const k of Object.keys(MODELS)) {
+    if (k === m.k) continue;
+    const score = avg(await readLines(k, c, long), 'score');
+    if (score > best.score) best = { k, score };
+    if (score > 0.95) break;
   }
-  const kept = best.r.filter(x => x.conf > 0.5 && x.text);
-  if (best.score > GOOD) { if (m.k !== best.k) m.hits = 0; m.k = best.k; m.hits++; m.misses = 0; } else m.misses++;
-  if (!kept.length) return null;
-  const script = scriptOf(kept.map(x => x.text).join(''));
-  const text = joinLines(kept.map(x => x.text), script), conf = avg(kept, 'conf');
-  if (!isSpeech(text, conf)) return null;
-  return { text, script };
+  if (best.score > 0.6) { m.k = best.k; m.sure = best.score > GOOD && long.length > 2; }
+  return best.k;
+}
+async function readBlock(c, b, k, inBubble) {
+  const r = await readLines(k, c, b.lines), kept = r.filter(x => x.conf > 0.4 && x.text);
+  const script = scriptOf(kept.map(x => x.text).join('')), text = joinLines(kept.map(x => x.text), script);
+  const conf = avg(r, 'conf') || 0;
+  return { text, script, conf, trust: judge(text, conf, inBubble) };
+}
+// A picture of one block for the second look, enlarged when the lettering is small.
+async function cutOut(c, b) {
+  const p = Math.round(Math.min(b.w, b.h) * 0.2) + 6, x = Math.max(0, b.x - p), y = Math.max(0, b.y - p), w = Math.min(c.width, b.x + b.w + p) - x, h = Math.min(c.height, b.y + b.h + p) - y;
+  const k = Math.min(2, 700 / Math.max(w, h)), [o, g] = canvas(Math.max(32, Math.round(w * k)), Math.max(32, Math.round(h * k)));
+  g.drawImage(c, x, y, w, h, 0, 0, o.width, o.height);
+  return new FileReaderSync().readAsDataURL(await o.convertToBlob({ type: 'image/jpeg', quality: 0.88 })).split(',')[1];
 }
 
 // ---------- colours and free space around a block ----------
@@ -204,21 +212,31 @@ async function tile({ src, data, i, prev, next, site, lang }) {
   if (after) g.drawImage(after, 0, full - top, W, after.height * W / after.width);
   const sc = scene(g, W, bottom - top);
   const all = groupLines(await findLines(c), sc.blocked);
-  // Each block belongs to the tile that holds its centre, so overlaps are never translated twice.
-  const mine = all.filter(b => { const m = b.y + b.h / 2 + top; return m >= y0 && m < y1; });
+  // Blocks near a seam are reported by both tiles and the page script keeps one, so none falls between them.
+  // Those running into the cut edge of this canvas are left to the tile that sees them whole.
+  const H = bottom - top, slack = W * 0.12, openTop = top < y0, openBottom = bottom > y1;
+  const mine = all.filter(b => {
+    const m = b.y + b.h / 2 + top, own = m >= y0 && m < y1;
+    const cut = (openTop && b.y < 4) || (openBottom && b.y + b.h > H - 4);
+    return own || (!cut && m >= y0 - slack && m < y1 + slack);
+  });
   const out = [];
+  const k2 = mine.length ? await pickReader(c, mine, site, lang) : null;
   for (const b of mine) {
-    const r = await readBlock(c, b, site, lang);
-    if (!r) continue;
-    const f = sc.room(b, all), size = b.lines.map(l => (b.vertical ? l.w : l.h)).sort((x, y) => x - y)[b.lines.length >> 1];
-    out.push({ text: r.text, script: r.script, x: f.x / W, y: (f.y + top) / full, w: f.w / W, h: f.h / full, size: size / W, bg: f.bg, flat: f.flat });
+    const f = sc.room(b, all), r = await readBlock(c, b, k2, f.flat);
+    // On its own in a Korean bubble, the very common reply '응' (yeah) reads as a circle.
+    if (k2 === 'ko' && f.flat && /^[O0o\u3147][.!?]?$/.test(r.text)) Object.assign(r, { text: r.text.replace(/^./, '응'), script: 'ko', trust: 'good' });
+    if (r.trust === 'no') continue;
+    if (k2 !== 'main' && r.script === 'auto' && k2 !== 'ru' && r.conf < 0.93) r.trust = 'ask'; // Latin letters on a Korean or Thai page are usually a misreading
+    const size = b.lines.map(l => (b.vertical ? l.w : l.h)).sort((x, y) => x - y)[b.lines.length >> 1];
+    out.push({ text: r.text, script: r.script, conf: r.conf, trust: r.trust, crop: r.trust === 'good' ? null : await cutOut(c, b), x: f.x / W, y: (f.y + top) / full, w: f.w / W, h: f.h / full, size: size / W, bg: f.bg, flat: f.flat });
   }
-  const sl = lang && lang !== 'auto' && lang !== 'other' ? (lang === 'zh' ? 'zh-CN' : lang) : null;
+  const sl = lang && lang !== 'auto' ? (lang === 'zh' ? 'zh-CN' : lang) : null, m = mem[site] = mem[site] || { k: 'main', sure: false };
   // Short kanji-only lines are Japanese if the page has kana; a long line without any kana is Chinese.
-  if (out.some(b => b.script === 'ja')) mem[site].kana = true; else if (out.some(b => b.script === 'han' && b.text.length >= 8)) mem[site].kana = false;
-  const kana = mem[site] && mem[site].kana;
-  for (const b of out) b.lang = sl || (b.script !== 'han' ? b.script : kana && b.text.length < 8 ? 'ja' : 'zh-CN');
-  return { blocks: out };
+  if (out.some(b => b.script === 'ja')) m.kana = true; else if (out.some(b => b.script === 'han' && b.text.length >= 8)) m.kana = false;
+  const usual = k2 === 'ko' ? 'ko' : k2 === 'th' ? 'th' : k2 === 'ru' ? 'ru' : m.kana ? 'ja' : 'auto';
+  for (const b of out) b.lang = sl || (b.script === 'han' ? (m.kana && b.text.length < 8 ? 'ja' : 'zh-CN') : b.script);
+  return { blocks: pageOrder(out, m.kana && k2 === 'main'), usual: sl || usual };
 }
 
 let chain = Promise.resolve();

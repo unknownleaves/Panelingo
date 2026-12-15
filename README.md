@@ -20,8 +20,9 @@ Open a comic page and press **Alt+T**, or click the Panelingo icon and flip the 
 
 1. **Find and read:** PaddleOCR models find and read the text in images near the screen, on your own computer. Nearest images go first.
 2. **Group:** lines are joined into speech bubbles in reading order, including vertical columns and bubbles split across two image files.
-3. **Translate:** the text is sent to Google Translate's free web endpoint. Images are never uploaded.
-4. **Draw:** the English is fitted into the bubble on top of the page.
+3. **Translate:** the text is sent to Google Translate's free web endpoint for an instant first version. Images are never uploaded.
+4. **Improve:** if [Ollama](https://ollama.com) is running with a suitable model (`qwen3-vl:8b-instruct` or `gemma4`), that model re-translates each page with the whole conversation as context, and re-reads lettering that was hard to make out. This stays on your computer.
+5. **Draw:** the English is fitted into the bubble on top of the page.
 
 | Reader | Languages |
 |---|---|

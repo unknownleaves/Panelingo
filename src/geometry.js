@@ -22,10 +22,32 @@ export function mapToBoxes(p, w, h, { on = 0.3, keep = 0.55, grow = 1.5 } = {}) 
     for (const q of splitRegion((x, y) => seen[y * w + x] === id, x0, y0, bw, bh)) {
       const d = q.w * q.h * grow / (2 * (q.w + q.h));
       const X0 = Math.max(0, q.x - d), Y0 = Math.max(0, q.y - d);
-      boxes.push({ x: X0, y: Y0, w: Math.min(w, q.x + q.w + d) - X0, h: Math.min(h, q.y + q.h + d) - Y0 });
+      const box = { x: X0, y: Y0, w: Math.min(w, q.x + q.w + d) - X0, h: Math.min(h, q.y + q.h + d) - Y0 };
+      const lean = slantOf((x, y) => seen[y * w + x] === id, q, d);
+      if (lean) box.lean = lean;
+      boxes.push(box);
     }
   }
   return boxes;
+}
+
+// Slanted lettering: the true angle, length and thickness of a line, or null when it is level.
+export function slantOf(inside, q, d) {
+  let n = 0, sx = 0, sy = 0; const pts = [];
+  for (let y = q.y; y < q.y + q.h; y++) for (let x = q.x; x < q.x + q.w; x++) if (inside(x, y)) { n++; sx += x; sy += y; pts.push(x, y); }
+  if (n < 30) return null;
+  const mx = sx / n, my = sy / n; let a = 0, b = 0, c = 0;
+  for (let i = 0; i < pts.length; i += 2) { const X = pts[i] - mx, Y = pts[i + 1] - my; a += X * X; b += X * Y; c += Y * Y; }
+  const gap = Math.hypot(a - c, 2 * b), t = (a + c + gap) / Math.max(1e-6, a + c - gap);
+  if (t < 3) return null; // too stubby for its direction to mean anything
+  let ang = Math.atan2(2 * b, a - c) / 2; // -90..90 degrees, 0 = level
+  if (ang < -Math.PI * 0.35) ang += Math.PI; // columns always point down
+  const off = Math.abs(ang) < Math.PI / 4 ? Math.abs(ang) : Math.abs(Math.abs(ang) - Math.PI / 2);
+  if (off < 0.06 || off > 0.7) return null;
+  const C = Math.cos(ang), S = Math.sin(ang); let u0 = 1e9, u1 = -1e9, v0 = 1e9, v1 = -1e9;
+  for (let i = 0; i < pts.length; i += 2) { const X = pts[i] - mx, Y = pts[i + 1] - my, u = X * C + Y * S, v = Y * C - X * S; u0 = Math.min(u0, u); u1 = Math.max(u1, u); v0 = Math.min(v0, v); v1 = Math.max(v1, v); }
+  const len = u1 - u0 + 1, thick = v1 - v0 + 1, e = len * thick * 1.5 / (2 * (len + thick)), mu = (u0 + u1) / 2, mv = (v0 + v1) / 2;
+  return { ang, cx: mx + mu * C - mv * S, cy: my + mu * S + mv * C, len: len + 2 * e, thick: thick + 2 * e };
 }
 
 // Two lines can fuse into one region where small print (furigana) bridges them. Cut at the thin place between.
@@ -112,8 +134,24 @@ export function joinLines(parts, script) {
   return parts.reduce((a, b) => (!a ? b : /\p{Ll}-$/u.test(a) ? a.slice(0, -1) + b : a + ' ' + b), '').replace(/\s+/g, ' ').trim();
 }
 
-// Worth showing? Drops art that was mistaken for text, page numbers and lone strokes.
-export function isSpeech(text, conf) {
+// How far to trust a reading: 'good' is shown as is, 'doubt' is shown but worth a second look,
+// 'ask' is only shown if the second look confirms it, 'no' is art, a page number or a stray mark.
+export function judge(text, conf, inBubble) {
   const letters = (text.match(/\p{L}/gu) || []).length;
-  return letters >= 2 && conf >= (letters < 4 ? 0.8 : 0.65);
+  const latinOnly = letters > 0 && !/[^\p{Script=Latin}\P{L}]/u.test(text);
+  if (!letters) return /^[\s\d.,:/-]*$/.test(text) || conf > 0.85 ? 'no' : 'ask'; // plain numbers and "..." need no translation
+  if (letters === 1 && latinOnly) return 'ask'; // a lone "O" is usually a misread character
+  if (conf >= 0.9) return 'good';
+  if (conf >= (inBubble ? 0.55 : letters < 3 ? 0.8 : 0.65)) return 'doubt';
+  return 'ask';
+}
+
+// The order people read a page in: rows top to bottom, then right-to-left for Japanese.
+export function pageOrder(blocks, rtl) {
+  const rows = [];
+  for (const b of [...blocks].sort((a, c) => a.y - c.y)) {
+    const r = rows[rows.length - 1], m = b.y + b.h / 2;
+    if (r && m < r.y1) { r.b.push(b); r.y1 = Math.min(r.y1, b.y + b.h); } else rows.push({ y1: b.y + b.h, b: [b] });
+  }
+  return rows.flatMap(r => r.b.sort((a, c) => (rtl ? c.x - a.x : a.x - c.x)));
 }

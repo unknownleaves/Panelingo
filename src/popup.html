@@ -12,10 +12,12 @@ input:checked{background:var(--red)}input:checked::after{left:21px}
 :focus-visible{outline:2px solid var(--red);outline-offset:2px}
 label.l{display:flex;justify-content:space-between;align-items:center;margin:14px 0 12px;padding-top:14px;border-top:1px solid var(--line)}
 select{font:inherit;padding:4px 6px;border:1px solid var(--line);border-radius:5px;background:var(--bg);color:var(--ink)}
+.ai{margin:0 0 14px;padding-top:12px;border-top:1px solid var(--line)}
 p{margin:0}
 </style>
 <h1>Panelingo</h1>
 <div class="row"><label class="site" for="on"><b id="host">…</b><span class="dim" id="state"></span></label><input type="checkbox" id="on"></div>
 <label class="l">Comic is in <select id="lang"><option value="auto">Detect</option><option value="ja">Japanese</option><option value="ko">Korean</option><option value="zh">Chinese</option></select></label>
-<p class="dim">Alt+T turns it on and off. Images stay on your PC; only the text it reads is sent to Google Translate.</p>
+<div class="row ai"><label class="site" for="ai"><b>AI on this PC</b><span class="dim" id="aistate">Checking…</span></label><input type="checkbox" id="ai"></div>
+<p class="dim">Alt+T turns it on and off. Images stay on your PC; only the text it reads goes to Google Translate.</p>
 <script src="popup.js"></script></html>

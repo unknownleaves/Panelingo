@@ -2,7 +2,7 @@
 (() => {
   if (window.__panelingo) { if (window.__panelingo.alive()) return; window.__panelingo.stop(); }
   const AHEAD = 2.5, BEHIND = 0.7, PARALLEL = 2, MIN_W = 260, MIN_H = 180;
-  let on = false, lang = 'auto', busy = 0, timer = 0, raf = 0, layer = null, pill = null, netDownUntil = 0, problem = '';
+  let on = false, lang = 'auto', ai = true, aiBusy = false, aiUntil = 0, busy = 0, timer = 0, raf = 0, layer = null, pill = null, netDownUntil = 0, problem = '';
   const pages = new Map(); // element -> state
 
   const alive = () => { try { return !!chrome.runtime.id; } catch { return false; } };
@@ -60,7 +60,7 @@
       if (!img && (el.width < 300 || el.height < 200)) continue;
       const r = el.getBoundingClientRect();
       if (r.width < MIN_W || r.height < MIN_H) continue;
-      pages.set(el, { el, src: srcOf(el), tiles: null, done: [], blocks: [], box: null, tries: 0, width: 0 });
+      pages.set(el, { el, src: srcOf(el), tiles: null, done: [], blocks: [], ai: [], box: null, tries: 0, width: 0 });
     }
     // Readers that draw on a canvas reuse it for the next page.
     for (const [el, s] of pages) if (el.tagName === 'CANVAS' && near(el) === 0 && !s.running) {
@@ -149,21 +149,68 @@
       const first = i === 0, last = i === s.tiles.length - 1;
       const prev = first ? neighbourSrc(s.el, -1) : undefined, next = last ? neighbourSrc(s.el, 1) : undefined;
       const r = await job(s, { t: 'tile', i, prev, next });
-      const items = r.blocks.map(b => ({ text: b.text, lang: b.lang }));
+      const blocks = r.blocks.filter(b => !double(s, b));
+      const items = blocks.filter(b => b.trust !== 'ask');
       let out = [];
       if (items.length) {
-        try { out = (await send({ t: 'translate', items })).out; problem = ''; }
-        catch (e) { netDownUntil = Date.now() + 8000; problem = 'The translation service isn’t answering. Trying again shortly.'; throw Object.assign(e, { net: true }); }
+        try { out = (await send({ t: 'translate', items: items.map(b => ({ text: b.text, lang: b.lang })) })).out; problem = ''; }
+        catch (e) { netDownUntil = Date.now() + 8000; problem = 'The translation service isn\u2019t answering. Trying again shortly.'; throw Object.assign(e, { net: true }); }
       }
       if (s.gone || forLang !== lang) { s.done[i] = null; return; }
-      r.blocks.forEach((b, k) => {
+      const fresh = blocks.filter(b => !double(s, b));
+      items.forEach((b, k) => {
         const t = out[k];
-        if (!t || !t.text || t.lang === 'en' || same(t.text, b.text)) return; // already English
-        s.blocks.push({ ...b, en: t.text });
+        b.en = t && t.text ? t.text : '';
+        if (t && (t.lang === 'en' || same(t.text, b.text))) b.skip = true; // already English
       });
+      s.blocks.push(...fresh);
+      const todo = fresh.filter(b => !b.skip);
+      const span = [s.tiles[i][0] / s.h, s.tiles[i][1] / s.h], clear = todo.filter(b => b.trust !== 'ask'), hard = todo.filter(b => b.crop);
+      // Words first; looking at pictures is slower, so it follows as a job of its own.
+      if (clear.length) s.ai.push({ span, blocks: clear, usual: r.usual, tries: 0, look: false });
+      if (hard.length) s.ai.push({ span, blocks: hard, usual: r.usual, tries: 0, look: true });
       s.done[i] = 'ok'; s.width = 0; // redraw
     } catch (e) { s.done[i] = null; if (!e.net) retry(s, e); }
     finally { s.running--; }
+  }
+  // Neighbouring tiles both report a bubble on their seam. Keep the first, unless the new one was read more fully.
+  function double(s, b) {
+    const R = s.el.getBoundingClientRect(), at = (r, q) => [r.left + q.x * r.width, r.top + q.y * r.height, r.left + (q.x + q.w) * r.width, r.top + (q.y + q.h) * r.height];
+    const n = at(R, b);
+    for (const o of pages.values()) {
+      if (!o.blocks.length) continue;
+      const r = o.el.getBoundingClientRect();
+      if (r.bottom < R.top - 5 || r.top > R.bottom + 5) continue;
+      for (const q of o.blocks) {
+        if (q === b) continue;
+        const m = at(r, q), w = Math.min(n[2], m[2]) - Math.max(n[0], m[0]), h = Math.min(n[3], m[3]) - Math.max(n[1], m[1]);
+        if (w > 0 && h > 0 && w * h > 0.4 * Math.min((n[2] - n[0]) * (n[3] - n[1]), (m[2] - m[0]) * (m[3] - m[1]))) {
+          if (b.text.length <= q.text.length * 1.2) return true;
+          o.blocks.splice(o.blocks.indexOf(q), 1); q.gone = true; o.width = 0;
+          return false;
+        }
+      }
+    }
+    return false;
+  }
+
+  // Second pass: the AI on this computer sees the whole conversation, and looks at lettering that was hard to read.
+  function pumpAI() {
+    if (!on || !ai || aiBusy || document.hidden || Date.now() < aiUntil) return;
+    let best = null, bd = Infinity;
+    for (const s of pages.values()) for (const j of s.ai) {
+      const d = near(s.el, j.span), cost = (d < 0 ? 1 - d : d) + (j.look ? 0.6 : 0);
+      if (d <= AHEAD && d >= -BEHIND && cost < bd) { bd = cost; best = { s, j }; }
+    }
+    if (!best) return;
+    const { s, j } = best;
+    s.ai.splice(s.ai.indexOf(j), 1);
+    aiBusy = true;
+    send({ to: 'ai', usual: j.usual, items: j.blocks.slice(0, j.look ? 8 : 99).map(b => ({ text: b.text, trust: b.trust, crop: j.look ? b.crop : null })) }).then(r => {
+      if (r.off) { aiUntil = Date.now() + 60000; s.ai.push(j); return; }
+      j.blocks.forEach((b, k) => { const t = r.out[k]; if (j.look) b.crop = null; if (t) { b.en = t.en; b.text = t.text; b.ai = true; } });
+      s.width = 0;
+    }).catch(() => { aiUntil = Date.now() + 5000; if (++j.tries < 3) s.ai.push(j); }).finally(() => { aiBusy = false; pumpAI(); });
   }
   const bare = t => t.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
   const same = (a, b) => bare(a) === bare(b);
@@ -173,6 +220,7 @@
     if (!s.box) { s.box = document.createElement('div'); s.box.className = 'page'; layer.root.append(s.box); }
     s.box.textContent = '';
     for (const b of s.blocks) {
+      if (b.skip || !b.en) continue;
       const d = document.createElement('div'), t = document.createElement('span');
       d.className = b.flat ? 'b' : 'b art'; t.textContent = b.en; d.title = b.text; d.append(t);
       const light = (b.bg[0] * 299 + b.bg[1] * 587 + b.bg[2] * 114) / 1000 > 140;
@@ -226,11 +274,12 @@
   }
 
   // ---------- on / off ----------
-  const tick = () => { if (!alive()) return stop(); scan(); pump(); };
+  const tick = () => { if (!alive()) return stop(); scan(); pump(); pumpAI(); };
   let queued = 0;
   const onScroll = () => { if (!queued) queued = setTimeout(() => { queued = 0; pump(); }, 80); };
   function apply(state) {
     if (state.lang !== lang) { lang = state.lang; for (const [el, s] of [...pages]) drop(el, s); }
+    ai = state.ai !== false;
     if (state.on === on) return;
     on = state.on;
     if (on) {

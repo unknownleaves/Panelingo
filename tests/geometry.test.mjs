@@ -1,5 +1,5 @@
 import test from 'node:test'; import assert from 'node:assert/strict';
-import { mapToBoxes, groupLines, tilesFor, scriptOf, joinLines, isSpeech } from '../src/geometry.js';
+import { mapToBoxes, groupLines, tilesFor, scriptOf, joinLines, judge, pageOrder, slantOf } from '../src/geometry.js';
 const map = (w, h, rects) => { const p = new Float32Array(w * h); for (const [x, y, a, b] of rects) for (let Y = y; Y < y + b; Y++) for (let X = x; X < x + a; X++) p[Y * w + X] = 0.9; return p; };
 test('columns bridged by furigana are split', () => assert.equal(mapToBoxes(map(100, 100, [[20, 10, 8, 70], [40, 10, 8, 60], [28, 30, 12, 12]]), 100, 100).length, 2));
 test('one solid line stays whole', () => assert.equal(mapToBoxes(map(100, 60, [[10, 20, 70, 10]]), 100, 60).length, 1));
@@ -9,4 +9,16 @@ test('rows read top to bottom; distant bubbles stay apart', () => { const g = gr
 test('an outline between lines keeps bubbles apart', () => assert.equal(groupLines([{ x: 0, y: 0, w: 200, h: 30 }, { x: 0, y: 40, w: 200, h: 30 }], () => true).length, 2));
 test('tiles cover a long strip with no gaps', () => { const t = tilesFor(800, 12001); assert.equal(t[0][0], 0); assert.equal(t.at(-1)[1], 12001); t.slice(1).forEach((x, i) => assert.equal(x[0], t[i][1])); assert.equal(tilesFor(1000, 1500).length, 1); });
 test('scripts and joining', () => { assert.equal(scriptOf('手紙だ'), 'ja'); assert.equal(scriptOf('快跑'), 'han'); assert.equal(scriptOf('가자'), 'ko'); assert.equal(joinLines(['手', '紙'], 'han'), '手紙'); assert.equal(joinLines(['some-', 'thing', 'else'], 'auto'), 'something else'); });
-test('page numbers and noise are not speech', () => { assert.equal(isSpeech('127', 1), false); assert.equal(isSpeech('…!?', 1), false); assert.equal(isSpeech('行くぞ', 0.95), true); });
+test('one-word replies are kept; numbers and stray marks are not', () => {
+  assert.equal(judge('왜?', 0.97, true), 'good'); assert.equal(judge('は?', 0.81, true), 'doubt'); assert.equal(judge('え?', 0.95, true), 'good');
+  assert.equal(judge('127', 1, true), 'no'); assert.equal(judge('…', 0.95, true), 'no'); assert.equal(judge('O', 0.84, true), 'ask'); assert.equal(judge('이슨되', 0.4, false), 'ask');
+});
+test('slanted lines are measured along their slant', () => {
+  const t = 0.2, on = (x, y) => { const u = (x - 100) * Math.cos(t) + (y - 50) * Math.sin(t), v = (y - 50) * Math.cos(t) - (x - 100) * Math.sin(t); return Math.abs(u) < 70 && Math.abs(v) < 8; };
+  const r = slantOf(on, { x: 0, y: 0, w: 200, h: 100 }, 0); assert.ok(Math.abs(r.ang - t) < 0.02); assert.ok(Math.abs(r.cx - 100) < 2);
+  assert.equal(slantOf((x, y) => x < 90 && y < 12, { x: 0, y: 0, w: 100, h: 20 }, 0), null);
+});
+test('page order is right to left for Japanese', () => {
+  const b = [{ x: 0, y: 0, w: 10, h: 50 }, { x: 80, y: 5, w: 10, h: 50 }, { x: 40, y: 200, w: 10, h: 50 }];
+  assert.deepEqual(pageOrder(b, true).map(q => q.x), [80, 0, 40]); assert.deepEqual(pageOrder(b, false).map(q => q.x), [0, 80, 40]);
+});

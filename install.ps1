@@ -9,7 +9,7 @@ $ProgressPreference = 'SilentlyContinue'   # the progress bar makes big download
 $dest = Join-Path $env:LOCALAPPDATA 'Panelingo'
 $tmp  = Join-Path $env:TEMP ("panelingo-" + [guid]::NewGuid())
 $zip  = "$tmp.zip"
-Write-Host "Downloading Panelingo (about 55 MB, this can take a minute)..." -ForegroundColor Cyan
+Write-Host "Downloading Panelingo (about 100 MB, this can take a minute or two)..." -ForegroundColor Cyan
 Invoke-WebRequest -UseBasicParsing 'https://github.com/unknownleaves/Panelingo/archive/refs/heads/main.zip' -OutFile $zip
 Write-Host "Unpacking..." -ForegroundColor Cyan
 Expand-Archive -Path $zip -DestinationPath $tmp -Force
