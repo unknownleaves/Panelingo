@@ -186,7 +186,15 @@ function scene(g, W, H) {
     }
     return { x: r.x0, y: r.y0, w: r.x1 - r.x0, h: r.y1 - r.y0, bg: P.c, flat: P.flat >= 0.65 };
   };
-  return { blocked, room };
+  // A lone character is easily boxed too tightly. Widen the box when that reaches clean paper all round.
+  const loosen = b => {
+    if (b.lines.length > 1 || Math.max(b.w, b.h) > 2.2 * Math.min(b.w, b.h) || paper(b).flat > 0.9) return;
+    for (const k of [0.2, 0.4, 0.6]) {
+      const p = Math.max(b.w, b.h) * k, t = { x: Math.max(0, b.x - p), y: Math.max(0, b.y - p), w: b.w + 2 * p, h: b.h + 2 * p };
+      if (paper(t).flat > 0.97) { Object.assign(b, t); return; }
+    }
+  };
+  return { blocked, room, loosen };
 }
 
 // ---------- jobs ----------
@@ -223,6 +231,7 @@ async function tile({ src, data, i, prev, next, site, lang }) {
   const out = [];
   const k2 = mine.length ? await pickReader(c, mine, site, lang) : null;
   for (const b of mine) {
+    sc.loosen(b);
     const f = sc.room(b, all), r = await readBlock(c, b, k2, f.flat);
     // On its own in a Korean bubble, the very common reply '응' (yeah) reads as a circle.
     if (k2 === 'ko' && f.flat && /^[O0o\u3147][.!?]?$/.test(r.text)) Object.assign(r, { text: r.text.replace(/^./, '응'), script: 'ko', trust: 'good' });
