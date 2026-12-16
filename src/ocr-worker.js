@@ -1,6 +1,6 @@
 // Reads text in comic images, entirely on this computer (PaddleOCR models on ONNX Runtime).
 import * as ort from './ort/ort.wasm.min.mjs';
-import { mapToBoxes, groupLines, tilesFor, scriptOf, joinLines, judge, pageOrder } from './geometry.js';
+import { mapToBoxes, groupLines, tilesFor, scriptOf, joinLines, judge, pageOrder, isStamp } from './geometry.js';
 
 const threads = n => (n > 4 ? Math.min(12, n >> 1) : Math.max(1, n - 1));
 ort.env.wasm.wasmPaths = new URL('./ort/', import.meta.url).href;
@@ -41,8 +41,14 @@ const canvas = (w, h) => { const c = new OffscreenCanvas(w, h), g = c.getContext
 
 // ---------- find lines ----------
 async function findLines(c) {
+  const k = Math.min(1.5, 960 / Math.min(c.width, c.height), 1600 / Math.max(c.width, c.height));
+  const fine = await scanAt(c, k), hit = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)) * Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+  // Huge brushed lettering is too big to be seen as text up close, so step back and look again.
+  const far = (await scanAt(c, k * 0.4)).filter(b => Math.min(b.w, b.h) > c.width * 0.09 && !fine.some(f => hit(f, b) > 0.3 * Math.min(f.w * f.h, b.w * b.h)));
+  return [...fine, ...far];
+}
+async function scanAt(c, k) {
   const W = c.width, H = c.height;
-  const k = Math.min(1.5, 960 / Math.min(W, H), 1600 / Math.max(W, H));
   const w = Math.max(32, Math.round(W * k / 32) * 32), h = Math.max(32, Math.round(H * k / 32) * 32);
   const [, g] = canvas(w, h);
   g.drawImage(c, 0, 0, w, h);
@@ -204,20 +210,22 @@ async function open({ src, data }) {
 }
 // A neighbouring image; placeholders and spacers don't count.
 const piece = src => image(src).then(b => (b.width >= 300 ? b : null), () => null);
+async function pieces(list) { return (await Promise.all((list || []).map(piece))).filter(Boolean); }
 async function tile({ src, data, i, prev, next, site, lang }) {
   const im = await image(src, data), span = tilesFor(im.width, im.height)[i];
   const k = Math.min(1, 1600 / im.width), W = Math.round(im.width * k);
   const y0 = span[0] * k, y1 = span[1] * k, ext = Math.round(W * 0.35);
   const full = im.height * k;
-  const before = prev && i === 0 ? await piece(prev) : null;
-  const after = next && span[1] === im.height ? await piece(next) : null;
+  const before = i === 0 ? await pieces(prev) : [];
+  const after = span[1] === im.height ? await pieces(next) : [];
   // The canvas covers this tile plus a margin on each side, so a bubble cut by a tile or image edge is read whole.
-  const top = Math.round(y0 - (i || before ? ext : 0)), bottom = Math.round(y1 + (span[1] < im.height || after ? ext : 0));
+  const top = Math.round(y0 - (i || before.length ? ext : 0)), bottom = Math.round(y1 + (span[1] < im.height || after.length ? ext : 0));
   const [c, g] = canvas(W, bottom - top);
   g.fillStyle = '#fff'; g.fillRect(0, 0, W, bottom - top);
   g.drawImage(im, 0, -top, W, full);
-  if (before) { const h = before.height * W / before.width; g.drawImage(before, 0, -top - h, W, h); }
-  if (after) g.drawImage(after, 0, full - top, W, after.height * W / after.width);
+  // Nearest piece first, stacked outwards: some sites cut strips into slivers only a few pixels tall.
+  let at = -top; for (const q of before) { const h = q.height * W / q.width; at -= h; g.drawImage(q, 0, at, W, h); }
+  at = full - top; for (const q of after) { const h = q.height * W / q.width; g.drawImage(q, 0, at, W, h); at += h; }
   const sc = scene(g, W, bottom - top);
   const all = groupLines(await findLines(c), sc.blocked);
   // Blocks near a seam are reported by both tiles and the page script keeps one, so none falls between them.
@@ -234,11 +242,17 @@ async function tile({ src, data, i, prev, next, site, lang }) {
     sc.loosen(b);
     const f = sc.room(b, all), r = await readBlock(c, b, k2, f.flat);
     // On its own in a Korean bubble, the very common reply '응' (yeah) reads as a circle.
-    if (k2 === 'ko' && f.flat && /^[O0o\u3147][.!?]?$/.test(r.text)) Object.assign(r, { text: r.text.replace(/^./, '응'), script: 'ko', trust: 'good' });
-    if (r.trust === 'no') continue;
+    const size = b.lines.map(l => (l.lean ? l.lean.thick : b.vertical ? l.w : l.h)).sort((x, y) => x - y)[b.lines.length >> 1];
+    if (k2 === 'ko' && f.flat && r.conf > 0.7 && Math.min(f.w, f.h) > W * 0.035 && /^[O0o\u3147][.!?]?$/.test(r.text)) Object.assign(r, { text: r.text.replace(/^./, '응'), script: 'ko', trust: 'good' });
+    // Lettering was found here, so drawing a blank means it's hard to read, not that nothing is there.
+    if (r.trust === 'no' && (size > W * 0.07 || (!r.text && f.flat && size > W * 0.03))) r.trust = 'ask';
+    if (r.trust === 'no' || isStamp(r.text)) continue;
     if (k2 !== 'main' && r.script === 'auto' && k2 !== 'ru' && r.conf < 0.93) r.trust = 'ask'; // Latin letters on a Korean or Thai page are usually a misreading
-    const size = b.lines.map(l => (b.vertical ? l.w : l.h)).sort((x, y) => x - y)[b.lines.length >> 1];
-    out.push({ text: r.text, script: r.script, conf: r.conf, trust: r.trust, crop: r.trust === 'good' ? null : await cutOut(c, b), x: f.x / W, y: (f.y + top) / full, w: f.w / W, h: f.h / full, size: size / W, bg: f.bg, flat: f.flat });
+    if (r.trust === 'ask' && size < W * 0.02 && Math.min(f.w, f.h) < W * 0.035) continue; // specks and sparkles
+    // Big brushed lettering that didn't read as words is most likely a drawn sound effect.
+    const sfx = r.trust === 'ask' && size > W * 0.07, t = b.tilt && !sfx ? b.tilt : null;
+    if (t) Object.assign(f, { x: t.cx - t.w / 2, y: t.cy - t.h / 2, w: t.w, h: t.h });
+    out.push({ sfx, ang: t ? t.ang : 0, text: r.text, script: r.script, conf: r.conf, trust: r.trust, crop: r.trust === 'good' ? null : await cutOut(c, b), x: f.x / W, y: (f.y + top) / full, w: f.w / W, h: f.h / full, size: size / W, bg: f.bg, flat: f.flat });
   }
   const sl = lang && lang !== 'auto' ? (lang === 'zh' ? 'zh-CN' : lang) : null, m = mem[site] = mem[site] || { k: 'main', sure: false };
   // Short kanji-only lines are Japanese if the page has kana; a long line without any kana is Chinese.

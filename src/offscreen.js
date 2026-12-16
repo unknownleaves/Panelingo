@@ -1,3 +1,4 @@
+import { isStamp } from './geometry.js';
 // Hosts the OCR worker, and talks to the AI model on this computer (Ollama) when there is one.
 const worker = new Worker('ocr-worker.js', { type: 'module' });
 const waiting = new Map();
@@ -45,19 +46,34 @@ async function look(crop, usual) {
     { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] }, 160);
   return String(r.text || '').replace(/\s+/g, ' ').trim();
 }
+// Drawn sound effects need their own question. It's good at reading them but will also invent one where
+// there is only art, so it counts only when the plain reading above found lettering too.
+const SFX = { ko: ['Korean webtoon', 'Hangul', ' Round shapes are the letter \u3147, not "O" or "0".', '쾅, 퍽, 두근, 움찔, 철썩, 덜컹, 하아, 흐윽, 으읏, 허억'], ja: ['Japanese manga', 'Japanese', '', 'ドカン, バン, ドキドキ, ビクッ, ガタン, はぁ, ううっ'], 'zh-CN': ['Chinese manhua', 'Chinese', '', '砰, 啪, 轰, 咚, 呼, 啊'] };
+async function soundEffect(crop, usual) {
+  const L = SFX[usual];
+  if (!L) return null;
+  const plain = await look(crop, usual);
+  if (!FOREIGN.test(plain) || isStamp(plain)) return null;
+  const r = await chat([{ role: 'user', content: `This is cut from a ${L[0]}. It probably shows a hand-drawn sound effect in ${L[1]}: brush letters that are tilted, stretched or overlapping, usually one to four syllables.${L[2]} Examples: ${L[3]}. Read the letters that are really drawn, then give it as a short English comic sound effect (like BAM, THUD, BA-DUMP, FLINCH, SMACK, HAAH, SOB, NGH, GASP). If no letters are drawn, use empty strings. JSON: {"written":"...","english":"..."}`, images: [crop] }],
+    { type: 'object', properties: { written: { type: 'string' }, english: { type: 'string' } }, required: ['written', 'english'] }, 80);
+  const en = String(r.english || '').trim();
+  if (!FOREIGN.test(r.written || '') || isStamp(r.written) || !en || FOREIGN.test(en) || en.length > 40) return null;
+  return { en, text: String(r.written).trim() };
+}
 const story = new Map(); // page address -> recent lines, so names and pronouns stay consistent while scrolling
 async function refine({ items, usual, site }) {
   if (!await pickModel()) return { off: true };
   let looks = 0;
   for (const it of items) {
+    if (it.sfx) { it.done = it.crop ? await soundEffect(it.crop, usual).catch(() => null) : null; it.text = ''; continue; }
     if (!it.crop || looks >= 8) continue;
     looks++;
     const seen = await look(it.crop, usual).catch(() => '');
     // A single character with nothing around it is too easy to get wrong.
-    if (FOREIGN.test(seen) && seen.length < 200 && (seen.length > 1 || seen === it.text)) { it.text = seen; it.read = true; }
+    if (FOREIGN.test(seen) && !isStamp(seen) && seen.length < 200 && (seen.length > 1 || seen === it.text)) { it.text = seen; it.read = true; }
   }
   const use = items.filter(it => it.text && (it.trust !== 'ask' || it.read));
-  if (!use.length) return { out: items.map(() => null) };
+  if (!use.length) return { out: items.map(it => it.done || null) };
   const now = new Set(use.map(it => it.text)), past = (story.get(site) || []).filter(q => !now.has(q[0]));
   const lang = NAMES[usual] || 'the language of the page';
   const r = await chat([{ role: 'system', content: RULES }, { role: 'user', content:
@@ -71,7 +87,7 @@ async function refine({ items, usual, site }) {
   const ok = it => en.get(it) && !REFUSAL.test(en.get(it)) && !FOREIGN.test(en.get(it)) && en.get(it).length < 60 + it.text.length * 8;
   story.delete(site); story.set(site, [...past, ...use.filter(it => ok(it) && (it.trust === 'good' || it.read)).map(it => [it.text, en.get(it)])].slice(-12));
   while (story.size > 20) story.delete(story.keys().next().value);
-  return { out: items.map(it => (ok(it) ? { en: en.get(it), text: it.text } : null)) };
+  return { out: items.map(it => (it.done ? it.done : ok(it) ? { en: en.get(it), text: it.text } : null)) };
 }
 let line = Promise.resolve();
 

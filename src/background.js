@@ -67,7 +67,7 @@ async function allowImageHost(src, pageUrl) {
   refDone.set(host, referer);
 }
 async function ocr(msg, sender) {
-  for (const s of [msg.src, msg.prev, msg.next]) if (s) await allowImageHost(s, sender.url || '');
+  for (const s of [msg.src, ...(msg.prev || []), ...(msg.next || [])]) if (s) await allowImageHost(s, sender.url || '');
   await ensureOcr();
   const r = await chrome.runtime.sendMessage({ ...msg, to: 'ocr', site: String((sender.tab && sender.tab.url) || sender.url).split('#')[0] });
   seen();

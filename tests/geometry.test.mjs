@@ -1,5 +1,5 @@
 import test from 'node:test'; import assert from 'node:assert/strict';
-import { mapToBoxes, groupLines, tilesFor, scriptOf, joinLines, judge, pageOrder, slantOf } from '../src/geometry.js';
+import { mapToBoxes, groupLines, tilesFor, scriptOf, joinLines, judge, pageOrder, slantOf, isStamp, alike } from '../src/geometry.js';
 const map = (w, h, rects) => { const p = new Float32Array(w * h); for (const [x, y, a, b] of rects) for (let Y = y; Y < y + b; Y++) for (let X = x; X < x + a; X++) p[Y * w + X] = 0.9; return p; };
 test('columns bridged by furigana are split', () => assert.equal(mapToBoxes(map(100, 100, [[20, 10, 8, 70], [40, 10, 8, 60], [28, 30, 12, 12]]), 100, 100).length, 2));
 test('one solid line stays whole', () => assert.equal(mapToBoxes(map(100, 60, [[10, 20, 70, 10]]), 100, 60).length, 1));
@@ -22,3 +22,13 @@ test('page order is right to left for Japanese', () => {
   const b = [{ x: 0, y: 0, w: 10, h: 50 }, { x: 80, y: 5, w: 10, h: 50 }, { x: 40, y: 200, w: 10, h: 50 }];
   assert.deepEqual(pageOrder(b, true).map(q => q.x), [80, 0, 40]); assert.deepEqual(pageOrder(b, false).map(q => q.x), [0, 80, 40]);
 });
+test('a slanted two-line shout is one block, not two overlapping ones', () => {
+  const C = Math.cos(-0.3), S = Math.sin(-0.3), mk = (u, v, len, thick) => { const cx = 300 + u * C - v * S, cy = 300 + u * S + v * C, w = len * C + thick * -S, h = len * -S + thick * C; return { x: cx - w / 2, y: cy - h / 2, w, h, lean: { ang: -0.3, cx, cy, len, thick } }; };
+  const g = groupLines([mk(0, 70, 380, 80), mk(-60, -20, 180, 80)], () => true);
+  assert.equal(g.length, 1); assert.deepEqual(g[0].lines.map(l => l.lean.len), [180, 380]); assert.ok(Math.abs(g[0].tilt.ang + 0.3) < 1e-6);
+});
+test('site stamps are dropped, dialogue is not', () => {
+  for (const t of ['TOON 뉴엑스트', '뉴엑스툰', 'newxtoon5.com', 'Read Comic 18+ Online For Free', '(뉴엑스트', '액스트']) assert.ok(isStamp(t), t);
+  for (const t of ['새로운 뉴스 봤어?', '엑스트라 역할이야', '가자', 'OK!']) assert.ok(!isStamp(t), t);
+});
+test('the same words match despite a misread letter; different lines do not', () => { assert.ok(alike('어떡해! 누가 들으면', '어떡헤멧! 누가 들으면')); assert.ok(!alike('물이', '흘러 넘쳐요!')); });

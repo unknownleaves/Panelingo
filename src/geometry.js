@@ -73,8 +73,18 @@ export function splitRegion(inside, x0, y0, bw, bh) {
 
 const overlap = (a0, a1, b0, b1) => Math.min(a1, b1) - Math.max(a0, b0);
 
+// A line's box in a frame turned by `ang`, so slanted lines can be compared as if they were level.
+export function level(l, ang) {
+  const t = l.lean || { cx: l.x + l.w / 2, cy: l.y + l.h / 2, len: l.w, thick: l.h }, C = Math.cos(ang), S = Math.sin(ang);
+  const cx = t.cx * C + t.cy * S, cy = t.cy * C - t.cx * S;
+  return { x: cx - t.len / 2, y: cy - t.thick / 2, w: t.len, h: t.thick };
+}
+const tiltOf = l => (l.lean && Math.abs(l.lean.ang) < Math.PI / 4 ? l.lean.ang : 0);
+
 // Do two lines belong to the same speech bubble? blocked(a, b, vertical) reports an outline between them.
 export function sameBlock(a, b, blocked) {
+  const ta = tiltOf(a), tb = tiltOf(b);
+  if ((ta || tb) && Math.abs(ta - tb) < 0.16) return sameBlock({ ...level(a, (ta + tb) / 2) }, { ...level(b, (ta + tb) / 2) }, null);
   const va = a.h > a.w * 1.5, vb = b.h > b.w * 1.5;
   const squareA = !va && a.w < a.h * 1.5, squareB = !vb && b.w < b.h * 1.5;
   for (const vertical of [true, false]) {
@@ -104,6 +114,13 @@ export function groupLines(lines, blocked) {
     const x = Math.min(...ls.map(l => l.x)), y = Math.min(...ls.map(l => l.y));
     const w = Math.max(...ls.map(l => l.x + l.w)) - x, h = Math.max(...ls.map(l => l.y + l.h)) - y;
     const vertical = ls.reduce((s, l) => s + (l.h > l.w * 1.5 ? 1 : l.w > l.h * 1.5 ? -1 : 0) * l.w * l.h, 0) > 0;
+    const tilts = ls.map(tiltOf).filter(Boolean);
+    if (!vertical && tilts.length * 2 > ls.length) { // a slanted block: keep its real outline as well as its upright box
+      const ang = tilts.reduce((s, t) => s + t, 0) / tilts.length, bs = ls.map(l => Object.assign(level(l, ang), { l }));
+      const X0 = Math.min(...bs.map(q => q.x)), X1 = Math.max(...bs.map(q => q.x + q.w)), Y0 = Math.min(...bs.map(q => q.y)), Y1 = Math.max(...bs.map(q => q.y + q.h));
+      const mx = (X0 + X1) / 2, my = (Y0 + Y1) / 2, C = Math.cos(ang), S = Math.sin(ang);
+      return { x, y, w, h, vertical, lines: order(bs, false).map(q => q.l), tilt: { ang, cx: mx * C - my * S, cy: mx * S + my * C, w: X1 - X0, h: Y1 - Y0 } };
+    }
     return { x, y, w, h, vertical, lines: order(ls, vertical) };
   });
 }
@@ -144,6 +161,18 @@ export function judge(text, conf, inBubble) {
   if (conf >= 0.9) return 'good';
   if (conf >= (inBubble ? 0.55 : letters < 3 ? 0.8 : 0.65)) return 'doubt';
   return 'ask';
+}
+
+// Site stamps printed over the art, which repeat on every picture and aren't part of the story.
+export const isStamp = t => /toon|comics?\b.*(free|online)|\.(com|net|club|org|io|me|xyz)\b|^\(?(뉴[엑역액]스.{0,2}|[엑액역]스.)\)?$/i.test(t.trim());
+
+// Are two readings the same words? Used where neighbouring tiles both saw one bubble.
+export function alike(a, b) {
+  const clean = t => [...t.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')], x = clean(a), y = clean(b);
+  if (!x.length || !y.length) return x.length === y.length;
+  const left = [...y]; let n = 0;
+  for (const c of x) { const i = left.indexOf(c); if (i >= 0) { left.splice(i, 1); n++; } }
+  return n >= Math.min(x.length, y.length) * 0.6;
 }
 
 // The order people read a page in: rows top to bottom, then right-to-left for Japanese.

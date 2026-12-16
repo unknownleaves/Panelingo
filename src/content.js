@@ -15,6 +15,7 @@
     .b{position:absolute;display:flex;align-items:center;justify-content:center;text-align:center;box-sizing:border-box;overflow:visible;
        font-family:"Comic Sans MS","Comic Neue","Chalkboard SE",Arial,sans-serif;font-weight:600;line-height:1.16;letter-spacing:0;border-radius:6px}
     .b.art{border-radius:4px;padding:2px 4px}
+    .b.sfx{color:#fff;font-style:italic;font-weight:800;letter-spacing:.03em;white-space:nowrap;-webkit-text-stroke:.26em #1b1514;paint-order:stroke fill}
     .b span{display:block;max-width:100%}
     .pill{position:fixed;left:12px;bottom:12px;max-width:320px;padding:7px 12px;border-radius:6px;background:#1c1a19;color:#fff;font:500 13px/1.35 system-ui,sans-serif;opacity:0;transition:opacity .2s}
     .pill.show{opacity:.94}
@@ -56,10 +57,12 @@
     for (const el of document.querySelectorAll('img,canvas')) {
       if (pages.has(el)) continue;
       const img = el.tagName === 'IMG';
-      if (img && (!el.complete || el.naturalWidth < 300 || el.naturalHeight < 200)) continue;
+      if (img && (!el.complete || el.naturalWidth < 300 || el.naturalHeight < 60 || /^(300x250|336x280|970x250)$/.test(el.naturalWidth + 'x' + el.naturalHeight))) continue;
       if (!img && (el.width < 300 || el.height < 200)) continue;
       const r = el.getBoundingClientRect();
-      if (r.width < MIN_W || r.height < MIN_H) continue;
+      if (r.width < MIN_W) continue;
+      // A short picture only counts as a slice of a strip, touching another slice.
+      if ((r.height < MIN_H || (img && el.naturalHeight < 200)) && !(img && (neighbour(el, 1) || neighbour(el, -1)))) continue;
       pages.set(el, { el, src: srcOf(el), tiles: null, done: [], blocks: [], ai: [], box: null, tries: 0, width: 0 });
     }
     // Readers that draw on a canvas reuse it for the next page.
@@ -136,18 +139,23 @@
     for (const o of document.images) {
       if (o === el || !/^https?:/.test(o.currentSrc || o.src)) continue;
       const q = o.getBoundingClientRect();
-      if (Math.abs(q.width - r.width) < 3 && Math.abs(q.left - r.left) < 3 && q.height > 20 && Math.abs(dir > 0 ? q.top - r.bottom : q.bottom - r.top) < 3) return o;
+      if (Math.abs(q.width - r.width) < 3 && Math.abs(q.left - r.left) < 3 && q.height > 1 && Math.abs(dir > 0 ? q.top - r.bottom : q.bottom - r.top) < 3) return o;
     }
     return null;
   }
-  const neighbourSrc = (el, dir) => { const o = neighbour(el, dir); return o ? o.currentSrc || o.src : undefined; };
+  // Enough pieces to see a whole bubble past the edge, however thin the slices are.
+  function neighbours(el, dir) {
+    const list = [], want = el.getBoundingClientRect().width * 0.35; let got = 0;
+    for (let o = neighbour(el, dir); o && got < want && list.length < 8; o = neighbour(o, dir)) { list.push(o.currentSrc || o.src); got += o.getBoundingClientRect().height; }
+    return list;
+  }
 
   async function readTile(s, i) {
     s.done[i] = 'busy'; s.running = (s.running || 0) + 1;
     const forLang = lang;
     try {
       const first = i === 0, last = i === s.tiles.length - 1;
-      const prev = first ? neighbourSrc(s.el, -1) : undefined, next = last ? neighbourSrc(s.el, 1) : undefined;
+      const prev = first ? neighbours(s.el, -1) : [], next = last ? neighbours(s.el, 1) : [];
       const r = await job(s, { t: 'tile', i, prev, next });
       const blocks = r.blocks.filter(b => !double(s, b));
       const items = blocks.filter(b => b.trust !== 'ask');
@@ -168,7 +176,7 @@
       const span = [s.tiles[i][0] / s.h, s.tiles[i][1] / s.h], clear = todo.filter(b => b.trust !== 'ask'), hard = todo.filter(b => b.crop);
       // Words first; looking at pictures is slower, so it follows as a job of its own.
       if (clear.length) s.ai.push({ span, blocks: clear, usual: r.usual, tries: 0, look: false });
-      if (hard.length) s.ai.push({ span, blocks: hard, usual: r.usual, tries: 0, look: true });
+      for (let k = 0; k < hard.length; k += 4) s.ai.push({ span, blocks: hard.slice(k, k + 4), usual: r.usual, tries: 0, look: true });
       s.done[i] = 'ok'; s.width = 0; // redraw
     } catch (e) { s.done[i] = null; if (!e.net) retry(s, e); }
     finally { s.running--; }
@@ -180,11 +188,13 @@
     for (const o of pages.values()) {
       if (!o.blocks.length) continue;
       const r = o.el.getBoundingClientRect();
-      if (r.bottom < R.top - 5 || r.top > R.bottom + 5) continue;
+      if (r.bottom < R.top - R.width * 0.4 || r.top > R.bottom + R.width * 0.4) continue;
       for (const q of o.blocks) {
         if (q === b) continue;
         const m = at(r, q), w = Math.min(n[2], m[2]) - Math.max(n[0], m[0]), h = Math.min(n[3], m[3]) - Math.max(n[1], m[1]);
-        if (w > 0 && h > 0 && w * h > 0.4 * Math.min((n[2] - n[0]) * (n[3] - n[1]), (m[2] - m[0]) * (m[3] - m[1]))) {
+        const A = (n[2] - n[0]) * (n[3] - n[1]), B = (m[2] - m[0]) * (m[3] - m[1]);
+        // Boxes of different lines can overlap when the lettering is slanted, so the words have to match too.
+        if (w > 0 && h > 0 && w * h > 0.4 * Math.min(A, B) && (alike(b.text, q.text) || w * h > 0.75 * Math.max(A, B))) {
           if (b.text.length <= q.text.length * 1.2) return true;
           o.blocks.splice(o.blocks.indexOf(q), 1); q.gone = true; o.width = 0;
           return false;
@@ -206,11 +216,17 @@
     const { s, j } = best;
     s.ai.splice(s.ai.indexOf(j), 1);
     aiBusy = true;
-    send({ to: 'ai', usual: j.usual, items: j.blocks.slice(0, j.look ? 8 : 99).map(b => ({ text: b.text, trust: b.trust, crop: j.look ? b.crop : null })) }).then(r => {
+    send({ to: 'ai', usual: j.usual, items: j.blocks.slice(0, j.look ? 8 : 99).map(b => ({ text: b.text, trust: b.trust, sfx: b.sfx, crop: j.look ? b.crop : null })) }).then(r => {
       if (r.off) { aiUntil = Date.now() + 60000; s.ai.push(j); return; }
       j.blocks.forEach((b, k) => { const t = r.out[k]; if (j.look) b.crop = null; if (t) { b.en = t.en; b.text = t.text; b.ai = true; } });
       s.width = 0;
     }).catch(() => { aiUntil = Date.now() + 5000; if (++j.tries < 3) s.ai.push(j); }).finally(() => { aiBusy = false; pumpAI(); });
+  }
+  function alike(a, b) { // the same test as in geometry.js
+    const x = [...bare(a)], y = [...bare(b)]; let n = 0;
+    if (!x.length || !y.length) return x.length === y.length;
+    const left = [...y]; for (const c of x) { const i = left.indexOf(c); if (i >= 0) { left.splice(i, 1); n++; } }
+    return n >= Math.min(x.length, y.length) * 0.6;
   }
   const bare = t => t.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
   const same = (a, b) => bare(a) === bare(b);
@@ -223,6 +239,12 @@
       if (b.skip || !b.en) continue;
       const d = document.createElement('div'), t = document.createElement('span');
       d.className = b.flat ? 'b' : 'b art'; t.textContent = b.en; d.title = b.text; d.append(t);
+      if (b.sfx) { // keep the drawn lettering and write the English small across its foot
+        const z = Math.max(13, Math.min(30, b.h * h * 0.24, b.w * w * 1.7 / Math.max(3, b.en.length)));
+        d.className = 'b sfx'; d.style.fontSize = z + 'px'; d.style.left = b.x * w + 'px'; d.style.width = b.w * w + 'px';
+        d.style.top = (b.y + b.h) * h - z * 1.5 + 'px'; s.box.append(d); continue;
+      }
+      if (b.ang) d.style.rotate = b.ang + 'rad';
       const light = (b.bg[0] * 299 + b.bg[1] * 587 + b.bg[2] * 114) / 1000 > 140;
       d.style.background = `rgb(${b.bg.join()})`; d.style.color = light ? '#111' : '#fff';
       let bw = b.w * w, bh = b.h * h, bx = b.x * w, by = b.y * h;
