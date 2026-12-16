@@ -49,7 +49,7 @@ async function findLines(c) {
   for (const b of await scanAt(c, k * 0.4)) {
     const over = fine.filter(f => hit(f, b) > 0.3 * Math.min(area(f), area(b))), bits = over.length > 0 && over.reduce((s, f) => s + area(f), 0) < 0.3 * area(b);
     if (bits) over.forEach(f => lost.add(f));
-    if (bits || (!over.length && Math.min(b.w, b.h) > c.width * 0.09)) far.push(b);
+    if (bits || (!over.length && Math.min(b.w, b.h) > c.width * 0.09)) far.push(Object.assign(b, { big: !bits }));
   }
   return [...fine.filter(f => !lost.has(f)), ...far];
 }
@@ -259,6 +259,7 @@ async function tile({ src, data, i, prev, next, site, lang }) {
     // Big brushed lettering that didn't read as words is most likely a drawn sound effect.
     const sfx = r.trust === 'ask' && size > W * 0.07, t = b.tilt && !sfx ? b.tilt : null;
     if (t) Object.assign(f, { x: t.cx - t.w / 2, y: t.cy - t.h / 2, w: t.w, h: t.h });
+    if (sfx) Object.assign(f, { x: b.x, y: b.y, w: b.w, h: b.h }); // the lettering itself, not the space around it
     out.push({ sfx, ang: t ? t.ang : 0, text: r.text, script: r.script, conf: r.conf, trust: r.trust, crop: r.trust === 'good' ? null : await cutOut(c, b), x: f.x / W, y: (f.y + top) / full, w: f.w / W, h: f.h / full, size: size / W, bg: f.bg, flat: f.flat });
   }
   const sl = lang && lang !== 'auto' ? (lang === 'zh' ? 'zh-CN' : lang) : null, m = mem[site] = mem[site] || { k: 'main', sure: false };

@@ -34,7 +34,7 @@ Open a comic page and press **Alt+T**, or click the Panelingo icon and flip the 
 ## Known limits
 
 - Translations are machine quality.
-- Large hand-drawn sound effects are often skipped, and messy handwriting can be misread.
+- Large hand-drawn sound effects need the local AI model. Without Ollama they stay untranslated. Messy handwriting can be misread.
 - Sites that lock their images can't be read.
 - The Google endpoint is unofficial, so it could be limited or changed without notice.
 

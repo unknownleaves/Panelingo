@@ -173,10 +173,11 @@
       });
       s.blocks.push(...fresh);
       const todo = fresh.filter(b => !b.skip);
-      const span = [s.tiles[i][0] / s.h, s.tiles[i][1] / s.h], clear = todo.filter(b => b.trust !== 'ask'), hard = todo.filter(b => b.crop);
+      const span = [s.tiles[i][0] / s.h, s.tiles[i][1] / s.h], clear = todo.filter(b => b.trust !== 'ask'), hard = todo.filter(b => b.crop && !b.sfx), sounds = todo.filter(b => b.sfx);
       // Words first; looking at pictures is slower, so it follows as a job of its own.
       if (clear.length) s.ai.push({ span, blocks: clear, usual: r.usual, tries: 0, look: false });
       for (let k = 0; k < hard.length; k += 4) s.ai.push({ span, blocks: hard.slice(k, k + 4), usual: r.usual, tries: 0, look: true });
+      for (const b of sounds) s.ai.push({ span, blocks: [b], usual: r.usual, tries: 0, look: true, late: true }); // dialogue first
       s.done[i] = 'ok'; s.width = 0; // redraw
     } catch (e) { s.done[i] = null; if (!e.net) retry(s, e); }
     finally { s.running--; }
@@ -209,7 +210,7 @@
     if (!on || !ai || aiBusy || document.hidden || Date.now() < aiUntil) return;
     let best = null, bd = Infinity;
     for (const s of pages.values()) for (const j of s.ai) {
-      const d = near(s.el, j.span), cost = (d < 0 ? 1 - d : d) + (j.look ? 0.6 : 0);
+      const d = near(s.el, j.span), cost = (d < 0 ? 1 - d : d) + (j.late ? 1 : j.look ? 0.6 : 0);
       if (d <= AHEAD && d >= -BEHIND && cost < bd) { bd = cost; best = { s, j }; }
     }
     if (!best) return;
@@ -240,7 +241,7 @@
       const d = document.createElement('div'), t = document.createElement('span');
       d.className = b.flat ? 'b' : 'b art'; t.textContent = b.en; d.title = b.text; d.append(t);
       if (b.sfx) { // keep the drawn lettering and write the English small across its foot
-        const z = Math.max(13, Math.min(30, b.h * h * 0.24, b.w * w * 1.7 / Math.max(3, b.en.length)));
+        const z = Math.max(13, Math.min(32, b.h * h * 0.28, b.w * w * 1.7 / Math.max(3, b.en.length)));
         d.className = 'b sfx'; d.style.fontSize = z + 'px'; d.style.left = b.x * w + 'px'; d.style.width = b.w * w + 'px';
         d.style.top = (b.y + b.h) * h - z * 1.5 + 'px'; s.box.append(d); continue;
       }

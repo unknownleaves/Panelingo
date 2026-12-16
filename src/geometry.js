@@ -83,6 +83,11 @@ const tiltOf = l => (l.lean && Math.abs(l.lean.ang) < Math.PI / 4 ? l.lean.ang :
 
 // Do two lines belong to the same speech bubble? blocked(a, b, vertical) reports an outline between them.
 export function sameBlock(a, b, blocked) {
+  if (a.big || b.big) { // drawn sounds stand alone: join only pieces that touch
+    if (!a.big || !b.big) return false;
+    const near = Math.min(a.w, a.h, b.w, b.h) * 0.1;
+    return overlap(a.x, a.x + a.w, b.x, b.x + b.w) > -near && overlap(a.y, a.y + a.h, b.y, b.y + b.h) > -near;
+  }
   const ta = tiltOf(a), tb = tiltOf(b);
   if ((ta || tb) && Math.abs(ta - tb) < 0.16) return sameBlock({ ...level(a, (ta + tb) / 2) }, { ...level(b, (ta + tb) / 2) }, null);
   const va = a.h > a.w * 1.5, vb = b.h > b.w * 1.5;

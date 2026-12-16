@@ -32,3 +32,4 @@ test('site stamps are dropped, dialogue is not', () => {
   for (const t of ['새로운 뉴스 봤어?', '엑스트라 역할이야', '가자', 'OK!']) assert.ok(!isStamp(t), t);
 });
 test('the same words match despite a misread letter; different lines do not', () => { assert.ok(alike('어떡해! 누가 들으면', '어떡헤멧! 누가 들으면')); assert.ok(!alike('물이', '흘러 넘쳐요!')); });
+test('separate drawn sounds are not lumped together', () => { const z = (x, y) => ({ x, y, w: 250, h: 250, big: true }); assert.equal(groupLines([z(0, 0), z(100, 350)]).length, 2); assert.equal(groupLines([z(0, 0), z(200, 100)]).length, 1); });
