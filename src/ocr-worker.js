@@ -44,8 +44,14 @@ async function findLines(c) {
   const k = Math.min(1.5, 960 / Math.min(c.width, c.height), 1600 / Math.max(c.width, c.height));
   const fine = await scanAt(c, k), hit = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)) * Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
   // Huge brushed lettering is too big to be seen as text up close, so step back and look again.
-  const far = (await scanAt(c, k * 0.4)).filter(b => Math.min(b.w, b.h) > c.width * 0.09 && !fine.some(f => hit(f, b) > 0.3 * Math.min(f.w * f.h, b.w * b.h)));
-  return [...fine, ...far];
+  // And where the close-up only caught a fragment of a letter, the wider view's box replaces it.
+  const area = b => b.w * b.h, far = [], lost = new Set();
+  for (const b of await scanAt(c, k * 0.4)) {
+    const over = fine.filter(f => hit(f, b) > 0.3 * Math.min(area(f), area(b))), bits = over.length > 0 && over.reduce((s, f) => s + area(f), 0) < 0.3 * area(b);
+    if (bits) over.forEach(f => lost.add(f));
+    if (bits || (!over.length && Math.min(b.w, b.h) > c.width * 0.09)) far.push(b);
+  }
+  return [...fine.filter(f => !lost.has(f)), ...far];
 }
 async function scanAt(c, k) {
   const W = c.width, H = c.height;
@@ -244,6 +250,7 @@ async function tile({ src, data, i, prev, next, site, lang }) {
     // On its own in a Korean bubble, the very common reply '응' (yeah) reads as a circle.
     const size = b.lines.map(l => (l.lean ? l.lean.thick : b.vertical ? l.w : l.h)).sort((x, y) => x - y)[b.lines.length >> 1];
     if (k2 === 'ko' && f.flat && r.conf > 0.7 && Math.min(f.w, f.h) > W * 0.035 && /^[O0o\u3147][.!?]?$/.test(r.text)) Object.assign(r, { text: r.text.replace(/^./, '응'), script: 'ko', trust: 'good' });
+    if (k2 === 'ko' && f.flat && /^응[.!?…]*$/.test(r.text) && r.conf > 0.4) r.trust = 'good';
     // Lettering was found here, so drawing a blank means it's hard to read, not that nothing is there.
     if (r.trust === 'no' && (size > W * 0.07 || (!r.text && f.flat && size > W * 0.03))) r.trust = 'ask';
     if (r.trust === 'no' || isStamp(r.text)) continue;
