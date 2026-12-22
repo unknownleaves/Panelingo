@@ -8,7 +8,7 @@ worker.onerror = e => { for (const f of waiting.values()) f({ error: 'Text reade
 
 // ---------- the AI ----------
 const AI = 'http://127.0.0.1:11434';
-const NAMES = { ja: 'Japanese', ko: 'Korean', 'zh-CN': 'Chinese', zh: 'Chinese', th: 'Thai', ru: 'Russian', auto: 'the language of the page' };
+const NAMES = { ja: 'Japanese', ko: 'Korean', 'zh-CN': 'Chinese', zh: 'Chinese', th: 'Thai', ru: 'Russian', es: 'Spanish', pt: 'Portuguese', fr: 'French', it: 'Italian', de: 'German', auto: 'the language of the page' };
 const RULES = `You translate comics (manga, manhwa, manhua) into natural English. You get the speech bubbles of one page in reading order.
 Rules:
 - Translate every numbered line faithfully: same meaning, same tone, same strength of language. Add nothing, soften nothing, leave nothing out.

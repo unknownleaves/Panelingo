@@ -75,7 +75,7 @@ async function ocr(msg, sender) {
 }
 
 // ---------- translation ----------
-const memo = new Map();
+const memo = new Map(), pageLang = new Map(); // tab -> languages Google has found there
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function askGoogle(texts, sl) {
   const body = new URLSearchParams();
@@ -95,7 +95,7 @@ async function askGoogle(texts, sl) {
     }
   }
 }
-async function translate(items) {
+async function translate(items, tab) {
   const groups = {};
   for (const it of items) if (!memo.has(it.lang + it.text)) (groups[it.lang] = groups[it.lang] || new Set()).add(it.text);
   await Promise.all(Object.entries(groups).map(async ([lang, set]) => {
@@ -105,7 +105,14 @@ async function translate(items) {
       (await askGoogle(part, lang)).forEach((r, k) => memo.set(lang + part[k], r));
     }
   }));
-  const out = items.map(it => memo.get(it.lang + it.text));
+  // Google calls short lines like "¿EH?" English. When the rest of the page is Spanish (or similar), ask again in that language.
+  const seen = pageLang.get(tab) || {};
+  items.forEach(it => { const r = memo.get(it.lang + it.text); if (it.lang === 'auto' && r && r.lang && r.lang !== 'en' && /^[a-z]{2}$/.test(r.lang)) seen[r.lang] = (seen[r.lang] || 0) + 1; });
+  pageLang.set(tab, seen);
+  const top = Object.entries(seen).sort((a, b) => b[1] - a[1])[0];
+  const again = top && top[1] >= 2 ? items.filter(it => it.lang === 'auto' && (memo.get(it.lang + it.text) || {}).lang === 'en' && !memo.has(top[0] + it.text)) : [];
+  if (again.length) { const tx = [...new Set(again.map(it => it.text))]; (await askGoogle(tx, top[0]).catch(() => [])).forEach((r, k) => memo.set(top[0] + tx[k], r)); }
+  const out = items.map(it => { const r = memo.get(it.lang + it.text), a = top && it.lang === 'auto' && r && r.lang === 'en' && memo.get(top[0] + it.text); return a && !a.text.toLowerCase().includes(it.text.toLowerCase()) ? { text: a.text, lang: top[0] } : r; });
   if (memo.size > 4000) memo.clear();
   return out;
 }
@@ -116,7 +123,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   const go = p => { p.then(reply, e => reply({ error: String((e && e.message) || e) })); return true; };
   if (msg.t === 'hello') return go(siteState(sender.tab).then(s => { badge(sender.tab.id, s.on); return s; }));
   if (msg.t === 'open' || msg.t === 'tile') return go(ocr(msg, sender));
-  if (msg.t === 'translate') return go(translate(msg.items).then(out => ({ out })));
+  if (msg.t === 'translate') return go(translate(msg.items, sender.tab && sender.tab.id).then(out => ({ out })));
   if (msg.t === 'popup') return go(chrome.tabs.get(msg.tabId).then(siteState));
   if (msg.t === 'set') return go(chrome.tabs.get(msg.tabId).then(async tab => { if ('ai' in msg.patch) { await chrome.storage.local.set({ aiOff: !msg.patch.ai }); await announce(tab); } else await setSite(tab, msg.patch); }).then(() => ({ ok: true })));
 });
@@ -130,3 +137,4 @@ chrome.alarms.onAlarm.addListener(async () => {
   const disk = await fetch(chrome.runtime.getURL('manifest.json'), { cache: 'no-store' }).then(r => r.json()).catch(() => null);
   if (disk && disk.version !== chrome.runtime.getManifest().version) chrome.runtime.reload();
 });
+chrome.tabs.onRemoved.addListener(id => pageLang.delete(id));

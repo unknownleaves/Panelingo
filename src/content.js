@@ -169,7 +169,8 @@
       items.forEach((b, k) => {
         const t = out[k];
         b.en = t && t.text ? t.text : '';
-        if (t && (t.lang === 'en' || same(t.text, b.text))) b.skip = true; // already English
+        if (t && t.lang === 'en' && same(t.text, b.text)) b.skip = true; // already English
+        else if (t && same(t.text, b.text)) b.en = ''; // Google gave it back untranslated: leave it to the AI
       });
       s.blocks.push(...fresh);
       const todo = fresh.filter(b => !b.skip);

@@ -111,14 +111,18 @@ async function readLines(k, c, lines) {
 }
 
 const GOOD = 0.88;
+const READER = { ja: 'main', zh: 'main', es: 'main', pt: 'main', fr: 'main', it: 'main', de: 'main', ko: 'ko', ru: 'ru', th: 'th' };
+// Does text in this script belong to that language? Latin text is reported as 'auto'.
+const CYR = /[\u0400-\u04ff]/;
+const fits = (lang, script, text) => ({ ko: script === 'ko', ja: script === 'ja' || script === 'han', zh: script === 'han', th: script === 'th', ru: CYR.test(text) }[lang] ?? (script === 'auto' && !CYR.test(text)));
 const mem = {}; // page address -> { k: its language's reader, sure, kana: saw Japanese }
 const avg = (r, f) => r.reduce((s, x) => s + x[f] * Math.max(1, x.text.length), 0) / r.reduce((s, x) => s + Math.max(1, x.text.length), 0);
 
 // One page, one language: decide it from the longest lines, where a wrong reader can't look right by luck.
 async function pickReader(c, blocks, site, lang) {
-  const forced = { ja: 'main', zh: 'main', ko: 'ko' }[lang];
-  if (forced) return forced;
-  const m = mem[site] = mem[site] || { k: 'main', sure: false };
+  // The language picked in the popup is only a starting point: a site often has comics in several languages.
+  const hint = READER[lang];
+  const m = mem[site] = mem[site] || { k: hint || 'main', sure: false };
   const long = blocks.flatMap(b => b.lines).map(l => ({ l, n: Math.max(l.w, l.h) / Math.min(l.w, l.h) })).sort((a, b) => b.n - a.n).slice(0, 4).map(x => x.l);
   if (!long.length) return m.k;
   let best = { k: m.k, score: avg(await readLines(m.k, c, long), 'score') };
@@ -129,8 +133,8 @@ async function pickReader(c, blocks, site, lang) {
     if (score > best.score) best = { k, score };
     if (score > 0.95) break;
   }
-  if (best.score > 0.6) { m.k = best.k; m.sure = best.score > GOOD && long.length > 2; }
-  return best.k;
+  if (best.score > 0.8) { m.k = best.k; m.sure = best.score > GOOD && long.length > 2; }
+  return best.score > 0.6 ? best.k : m.k;
 }
 async function readBlock(c, b, k, inBubble) {
   const r = await readLines(k, c, b.lines), kept = r.filter(x => x.conf > 0.4 && x.text);
@@ -262,12 +266,13 @@ async function tile({ src, data, i, prev, next, site, lang }) {
     if (sfx) Object.assign(f, { x: b.x, y: b.y, w: b.w, h: b.h }); // the lettering itself, not the space around it
     out.push({ sfx, ang: t ? t.ang : 0, text: r.text, script: r.script, conf: r.conf, trust: r.trust, crop: r.trust === 'good' ? null : await cutOut(c, b), x: f.x / W, y: (f.y + top) / full, w: f.w / W, h: f.h / full, size: size / W, bg: f.bg, flat: f.flat });
   }
-  const sl = lang && lang !== 'auto' ? (lang === 'zh' ? 'zh-CN' : lang) : null, m = mem[site] = mem[site] || { k: 'main', sure: false };
+  const want = lang && lang !== 'auto' ? lang : null, m = mem[site] = mem[site] || { k: 'main', sure: false };
   // Short kanji-only lines are Japanese if the page has kana; a long line without any kana is Chinese.
   if (out.some(b => b.script === 'ja')) m.kana = true; else if (out.some(b => b.script === 'han' && b.text.length >= 8)) m.kana = false;
   const usual = k2 === 'ko' ? 'ko' : k2 === 'th' ? 'th' : k2 === 'ru' ? 'ru' : m.kana ? 'ja' : 'auto';
-  for (const b of out) b.lang = sl || (b.script === 'han' ? (m.kana && b.text.length < 8 ? 'ja' : 'zh-CN') : b.script);
-  return { blocks: pageOrder(out, m.kana && k2 === 'main'), usual: sl || usual };
+  const google = l => (l === 'zh' ? 'zh-CN' : l), ours = want && out.filter(b => fits(want, b.script, b.text)).length * 2 >= out.length;
+  for (const b of out) b.lang = want && fits(want, b.script, b.text) ? google(want) : (b.script === 'han' ? (m.kana && b.text.length < 8 ? 'ja' : 'zh-CN') : b.script);
+  return { blocks: pageOrder(out, m.kana && k2 === 'main'), usual: ours ? google(want) : usual };
 }
 
 let chain = Promise.resolve();
