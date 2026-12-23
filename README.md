@@ -1,5 +1,7 @@
 # Panelingo
 
+> **Panelingo is not open source. All rights reserved.** You need the owner's written permission before you use, share or sell it. To ask, [open an issue](https://github.com/unknownleaves/Panelingo/issues). See [LICENSE](LICENSE).
+
 Translates manga, manhwa and manhua pages into English, right on the page, as you scroll.
 
 ## Install (Opera on Windows)
@@ -44,3 +46,7 @@ Open a comic page and press **Alt+T**, or click the Panelingo icon and flip the 
 - Raise `version` in `src/manifest.json` with every release. Installed copies reload themselves when the version on disk changes.
 
 Includes [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) models (Apache 2.0) and [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT). See `licenses/`.
+
+## Licence
+
+Copyright © 2026 unknownleaves. All rights reserved. Panelingo is proprietary software. Using, copying, changing, sharing or selling it needs the owner's written permission, and unauthorised use may lead to legal action: see [LICENSE](LICENSE). Third-party components keep their own licences.
