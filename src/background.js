@@ -3,6 +3,10 @@ const IDLE_CLOSE_MS = 5 * 60 * 1000;
 let lastOcr = 0;
 const seen = () => { lastOcr = Date.now(); chrome.storage.session.set({ lastSeen: lastOcr }).catch(() => {}); };
 
+// ---------- comic sites where translation starts on by itself (the switch in the popup still wins) ----------
+const COMIC_SITES = ['rawdex.net', 'manga18.club'];
+const onByDefault = host => COMIC_SITES.some(d => host === d || host.endsWith('.' + d));
+
 // ---------- per-site on/off (private windows are kept in memory only) ----------
 const area = tab => (tab && tab.incognito ? chrome.storage.session : chrome.storage.local);
 const hostOf = url => { try { const u = new URL(url); return /^https?:|^file:/.test(u.protocol) ? (u.hostname || 'local files') : ''; } catch { return ''; } };
@@ -11,7 +15,7 @@ async function siteState(tab) {
   const { sites = {} } = await area(tab).get('sites');
   const s = sites[host] || {};
   const { aiOff = false } = await chrome.storage.local.get('aiOff');
-  return { host, on: !!s.on, lang: s.lang || 'auto', ai: !aiOff };
+  return { host, on: s.on ?? onByDefault(host), lang: s.lang || 'auto', ai: !aiOff };
 }
 async function setSite(tab, patch) {
   const host = hostOf(tab.url);

@@ -16,7 +16,7 @@ The script downloads the extension and loads it into Opera (Developer mode → L
 
 ## Use
 
-Open a comic page and press **Alt+T**, or click the Panelingo icon and flip the switch. It remembers each site you turn on and stays off everywhere else. If it guesses the language wrong, pick it in the popup.
+Open a comic page and press **Alt+T**, or click the Panelingo icon and flip the switch. It remembers each site you turn on and stays off everywhere else, except the comic sites in `COMIC_SITES` at the top of `src/background.js` (rawdex.net, manga18.club), where it starts on by itself. If it guesses the language wrong, pick it in the popup.
 
 ## How it works
 
