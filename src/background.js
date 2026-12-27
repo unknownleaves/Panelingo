@@ -127,6 +127,11 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   const go = p => { p.then(reply, e => reply({ error: String((e && e.message) || e) })); return true; };
   if (msg.t === 'hello') return go(siteState(sender.tab).then(s => { badge(sender.tab.id, s.on); return s; }));
   if (msg.t === 'open' || msg.t === 'tile') return go(ocr(msg, sender));
+  if (msg.t === 'shot') return go((async () => { // a picture of what the tab is showing, for sites that lock their images
+    const tab = await chrome.tabs.get(sender.tab.id);
+    if (!tab.active) throw new Error('tab not in front');
+    return { url: await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 92 }) };
+  })());
   if (msg.t === 'translate') return go(translate(msg.items, sender.tab && sender.tab.id).then(out => ({ out })));
   if (msg.t === 'popup') return go(chrome.tabs.get(msg.tabId).then(siteState));
   if (msg.t === 'set') return go(chrome.tabs.get(msg.tabId).then(async tab => { if ('ai' in msg.patch) { await chrome.storage.local.set({ aiOff: !msg.patch.ai }); await announce(tab); } else await setSite(tab, msg.patch); }).then(() => ({ ok: true })));

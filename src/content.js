@@ -91,7 +91,7 @@
     while (busy < PARALLEL && Date.now() > netDownUntil) {
       let best = null, bd = Infinity;
       for (const s of pages.values()) {
-        if (s.failed || s.opening || Date.now() < (s.wait || 0)) continue;
+        if (s.failed || s.screen || s.opening || Date.now() < (s.wait || 0)) continue;
         const list = s.tiles ? s.tiles.map((t, i) => [i, [t[0] / s.h, t[1] / s.h]]) : [[-1, null]];
         for (const [i, span] of list) {
           if (i >= 0 && s.done[i]) continue;
@@ -114,13 +114,21 @@
     c.getContext('2d').drawImage(el, 0, 0);
     return c.toDataURL('image/jpeg', 0.93); // throws when the site locks the picture
   }
+  // The page itself may be allowed the picture when Panelingo isn't (same site, its own sign-in and checks).
+  async function fromPage(el) {
+    const src = el.currentSrc || el.src;
+    if (!src || !/^(https?|blob):/.test(src)) throw new Error('no address');
+    const b = await (await fetch(src, { credentials: 'include' })).blob();
+    if (!/^image\//.test(b.type) && b.size < 2000) throw new Error('not a picture');
+    return new Promise((ok, no) => { const f = new FileReader(); f.onload = () => ok(f.result); f.onerror = no; f.readAsDataURL(b); });
+  }
   async function job(s, m) {
     const ask = data => send({ ...m, src: s.src, data, lang });
     const web = /^https?:/.test(s.src);
     if (web && !s.useData) { try { return await ask(); } catch (e) { if (m.t !== 'open' || !/image|fetch|decode|source/i.test(e.message)) throw e; s.useData = true; } }
     // Already handed over once? The reader keeps recent pictures, so try without resending.
     if (s.sent) { try { return await ask(); } catch (e) { if (!/need-data|image|fetch/i.test(e.message)) throw e; } }
-    const r = await ask(await pixels(s.el)); s.sent = true; return r;
+    const r = await ask(await fromPage(s.el).catch(() => pixels(s.el))); s.sent = true; return r;
   }
   async function openPage(s) {
     s.opening = true;
@@ -129,7 +137,7 @@
     finally { s.opening = false; }
   }
   function retry(s, e) {
-    if (/taint|insecure|SecurityError/i.test(e.name + e.message)) { s.failed = true; problem = 'This site locks its images, so some pages can’t be read.'; return; }
+    if (/taint|insecure|SecurityError/i.test(e.name + e.message)) { if (window === top) { s.screen = true; s.cov = []; return; } s.failed = true; problem = 'This site locks its images, so some pages can’t be read.'; return; }
     if (++s.tries > 3) { s.failed = true; problem = 'Couldn’t read a page: ' + e.message; } else s.wait = Date.now() + 1500 * s.tries;
   }
 
@@ -157,6 +165,14 @@
       const first = i === 0, last = i === s.tiles.length - 1;
       const prev = first ? neighbours(s.el, -1) : [], next = last ? neighbours(s.el, 1) : [];
       const r = await job(s, { t: 'tile', i, prev, next });
+      await take(s, r, [s.tiles[i][0] / s.h, s.tiles[i][1] / s.h], forLang);
+      if (s.stale) { s.stale = false; s.done[i] = null; return; }
+      s.done[i] = 'ok'; s.width = 0; // redraw
+    } catch (e) { s.done[i] = null; if (!e.net) retry(s, e); }
+    finally { s.running--; }
+  }
+  // Translate what a reading found and queue it for the AI. span: the part of the picture it came from.
+  async function take(s, r, span, forLang) {
       const blocks = r.blocks.filter(b => !double(s, b));
       const items = blocks.filter(b => b.trust !== 'ask');
       let out = [];
@@ -164,7 +180,7 @@
         try { out = (await send({ t: 'translate', items: items.map(b => ({ text: b.text, lang: b.lang })) })).out; problem = ''; }
         catch (e) { netDownUntil = Date.now() + 8000; problem = 'The translation service isn\u2019t answering. Trying again shortly.'; throw Object.assign(e, { net: true }); }
       }
-      if (s.gone || forLang !== lang) { s.done[i] = null; return; }
+      if (s.gone || forLang !== lang) { s.stale = true; return; }
       const fresh = blocks.filter(b => !double(s, b));
       items.forEach((b, k) => {
         const t = out[k];
@@ -174,14 +190,67 @@
       });
       s.blocks.push(...fresh);
       const todo = fresh.filter(b => !b.skip);
-      const span = [s.tiles[i][0] / s.h, s.tiles[i][1] / s.h], clear = todo.filter(b => b.trust !== 'ask'), hard = todo.filter(b => b.crop && !b.sfx), sounds = todo.filter(b => b.sfx);
+      const clear = todo.filter(b => b.trust !== 'ask'), hard = todo.filter(b => b.crop && !b.sfx), sounds = todo.filter(b => b.sfx);
       // Words first; looking at pictures is slower, so it follows as a job of its own.
       if (clear.length) s.ai.push({ span, blocks: clear, usual: r.usual, tries: 0, look: false });
       for (let k = 0; k < hard.length; k += 4) s.ai.push({ span, blocks: hard.slice(k, k + 4), usual: r.usual, tries: 0, look: true });
       for (const b of sounds) s.ai.push({ span, blocks: [b], usual: r.usual, tries: 0, look: true, late: true }); // dialogue first
-      s.done[i] = 'ok'; s.width = 0; // redraw
-    } catch (e) { s.done[i] = null; if (!e.net) retry(s, e); }
-    finally { s.running--; }
+  }
+
+  // ---------- locked pictures: read what is on screen instead ----------
+  // Some sites won't hand their pictures to anything but the page. A screenshot of the tab still shows them,
+  // so once one is on screen and scrolling has stopped, that part is captured and read.
+  let shooting = false, lastScroll = 0, lastShot = 0;
+  const free = (s, a, b) => { // how much of a..b (picture fractions) hasn't been read yet
+    let left = b - a;
+    for (const [c, d] of s.cov) left -= Math.max(0, Math.min(b, d) - Math.max(a, c));
+    return left;
+  };
+  async function pumpScreen() {
+    if (!on || shooting || document.hidden || Date.now() - lastScroll < 300 || Date.now() - lastShot < 700) return;
+    for (const s of pages.values()) {
+      if (!s.screen || s.gone || !shown(s.el)) continue;
+      const p = pictureRect(s.el);
+      const x0 = Math.max(0, p.x), x1 = Math.min(innerWidth, p.x + p.w), y0 = Math.max(0, p.y), y1 = Math.min(innerHeight, p.y + p.h);
+      if (x1 - x0 < p.w * 0.6 || y1 - y0 < Math.min(p.h, innerHeight) * 0.3) continue;
+      const a = (y0 - p.y) / p.h, b = (y1 - p.y) / p.h;
+      if (free(s, a, b) < (b - a) * 0.15) continue;
+      shooting = true; lastShot = Date.now();
+      try { await shoot(s, p, x0, x1, y0, y1, a, b); } catch (e) { if (/permission|cannot|not allowed/i.test(e.message)) { s.failed = true; problem = 'This site locks its images, so some pages can\u2019t be read.'; } }
+      finally { shooting = false; setTimeout(pumpScreen, 750); }
+      return;
+    }
+  }
+  async function shoot(s, p, x0, x1, y0, y1, a, b) {
+    const forLang = lang;
+    const kids = [...layer.root.children]; // keep the English out of the picture
+    kids.forEach(k => k.style.setProperty('visibility', 'hidden', 'important'));
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    let shot;
+    try { shot = (await send({ t: 'shot' })).url; } finally { kids.forEach(k => k.style.removeProperty('visibility')); }
+    const now = pictureRect(s.el);
+    if (Math.abs(now.y - p.y) > 2 || Math.abs(now.x - p.x) > 2) return; // scrolled while capturing: try again later
+    const img = new Image(); img.src = shot; await img.decode();
+    const k = img.width / innerWidth, c = document.createElement('canvas');
+    c.width = Math.round((x1 - x0) * k); c.height = Math.round((y1 - y0) * k);
+    c.getContext('2d').drawImage(img, x0 * k, y0 * k, c.width, c.height, 0, 0, c.width, c.height);
+    const data = c.toDataURL('image/jpeg', 0.92), src = 'shot:' + Math.random();
+    const o = await send({ t: 'open', src, data, lang }), fx = (x0 - p.x) / p.w, fw = (x1 - x0) / p.w, fh = b - a;
+    let from = a, to = b, usual = 'auto'; const blocks = [];
+    for (let i = 0; i < o.tiles.length; i++) {
+      const r = await send({ t: 'tile', src, data, i, lang });
+      usual = r.usual || usual;
+      for (const q of r.blocks) {
+        // A bubble cut by the edge of the screen is left for a later capture that sees all of it.
+        const real = q.text && q.trust !== 'ask';
+        if (a > 0.0005 && q.y < 0.012) { if (real) from = Math.max(from, a + (q.y + q.h) * fh); continue; }
+        if (b < 0.9995 && q.y + q.h > 0.988) { if (real) to = Math.min(to, a + q.y * fh); continue; }
+        blocks.push(Object.assign(q, { x: fx + q.x * fw, w: q.w * fw, y: a + q.y * fh, h: q.h * fh, size: q.size * fw }));
+      }
+    }
+    s.cov.push(to - from > fh * 0.3 ? [from, to] : [a, b]); // always move on, even past a very tall bubble
+    await take(s, { blocks, usual }, [a, b], forLang);
+    s.stale = false; s.width = 0;
   }
   // Neighbouring tiles both report a bubble on their seam. Keep the first, unless the new one was read more fully.
   function double(s, b) {
@@ -291,6 +360,7 @@
     let text = problem;
     if (!text) for (const s of pages.values()) {
       if (s.failed || near(s.el) !== 0 || !shown(s.el)) continue;
+      if (s.screen) { const p = pictureRect(s.el), a = Math.max(0, -p.y) / p.h, b = Math.min(p.h, innerHeight - p.y) / p.h; if (b > a && free(s, a, b) > (b - a) * 0.15) { text = 'Translating\u2026'; break; } continue; }
       if (!s.tiles || s.tiles.some((t, i) => s.done[i] !== 'ok' && near(s.el, [t[0] / s.h, t[1] / s.h]) === 0)) { text = 'Translating…'; break; }
     }
     if (text) pill.textContent = text;
@@ -298,9 +368,9 @@
   }
 
   // ---------- on / off ----------
-  const tick = () => { if (!alive()) return stop(); scan(); pump(); pumpAI(); };
+  const tick = () => { if (!alive()) return stop(); scan(); pump(); pumpScreen(); pumpAI(); };
   let queued = 0;
-  const onScroll = () => { if (!queued) queued = setTimeout(() => { queued = 0; pump(); }, 80); };
+  const onScroll = () => { lastScroll = Date.now(); if (!queued) queued = setTimeout(() => { queued = 0; pump(); }, 80); };
   function apply(state) {
     if (state.lang !== lang) { lang = state.lang; for (const [el, s] of [...pages]) drop(el, s); }
     ai = state.ai !== false;

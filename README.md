@@ -37,7 +37,7 @@ Open a comic page and press **Alt+T**, or click the Panelingo icon and flip the 
 
 - Translations are machine quality.
 - Large hand-drawn sound effects need the local AI model. Without Ollama they stay untranslated. Messy handwriting can be misread.
-- Sites that lock their images can't be read.
+- Sites that lock their images are read from the screen instead: only what you can see, after you stop scrolling, so translations there appear a moment later. The English briefly blinks while each screenshot is taken.
 - The Google endpoint is unofficial, so it could be limited or changed without notice.
 
 ## Development
